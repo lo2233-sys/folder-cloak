@@ -1,3 +1,18 @@
+export type PrivacyEntityType =
+  | "id_number"
+  | "phone"
+  | "bank_card"
+  | "email"
+  | "person"
+  | "org"
+  | "address";
+
+export type TableColumnStrategy =
+  | "partial_mask"
+  | "consistent_code"
+  | "clear_column"
+  | "skip";
+
 export interface ReplacementRule {
   id: string;
   find: string;
@@ -16,6 +31,17 @@ export interface TaskOptions {
   anonymous_dir_prefix?: string;
   scanned_pdf_min_chars?: number;
   pdf_redact_fallback?: string;
+  auto_detect?: boolean;
+  auto_detect_types?: PrivacyEntityType[];
+  whitelist?: string[];
+}
+
+export interface TableColumnStrategyInput {
+  path: string;
+  sheet: string;
+  col_index: number;
+  entity_type: PrivacyEntityType;
+  strategy: TableColumnStrategy;
 }
 
 export interface TaskConfigPayload {
@@ -28,6 +54,7 @@ export interface TaskConfigPayload {
   }>;
   options: TaskOptions;
   exclude_paths: string[];
+  table_column_strategies?: TableColumnStrategyInput[];
 }
 
 export interface EngineWarning {
@@ -93,6 +120,29 @@ export interface FilePreviewItem {
   warnings: EngineWarning[];
 }
 
+export interface TableColumnProfile {
+  path: string;
+  sheet: string;
+  col_index: number;
+  col_letter: string;
+  header: string;
+  entity_type: PrivacyEntityType;
+  estimated_rows: number;
+  detection_source: "header" | "sampling";
+  schema_signature: string;
+  default_strategy: TableColumnStrategy;
+  samples: Array<{ original: string; masked: string }>;
+}
+
+export interface DetectedEntityItem {
+  entity_type: PrivacyEntityType;
+  value: string;
+  suggested_mask: string;
+  country: string;
+  count: number;
+  file_count: number;
+}
+
 export interface ScanResult {
   source_dir: string;
   output_dir: string;
@@ -103,9 +153,13 @@ export interface ScanResult {
     files_with_hits: number;
     total_warnings: number;
     hits_by_rule: Record<string, number>;
+    table_columns_detected?: number;
+    entities_detected?: number;
   };
   dirs: DirPreviewItem[];
   files: FilePreviewItem[];
+  table_columns?: TableColumnProfile[];
+  detected_entities?: DetectedEntityItem[];
   warnings: EngineWarning[];
 }
 
@@ -118,6 +172,7 @@ export interface ApplyResult {
     files_modified: number;
     metadata_cleared: number;
     items_renamed: number;
+    table_cells_masked?: number;
     content_hits_by_rule: Record<string, number>;
     name_hits_by_rule: Record<string, number>;
     total_warnings: number;

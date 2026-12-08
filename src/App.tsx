@@ -11,12 +11,18 @@ import {
   Shield,
   Sun,
 } from "lucide-react";
+import { AutoPrivacyBar } from "./components/AutoPrivacyBar";
 import { DropZone } from "./components/DropZone";
 import { PreviewTable } from "./components/PreviewTable";
 import { ProgressBar } from "./components/ProgressBar";
 import { RestorePanel } from "./components/RestorePanel";
 import { RuleEditor } from "./components/RuleEditor";
 import { SettingsPanel } from "./components/SettingsPanel";
+import {
+  SmartPreviewPanel,
+  makeColumnKey,
+  makeEntityKey,
+} from "./components/SmartPreviewPanel";
 import { useSettings } from "./contexts/SettingsContext";
 import { formatMsg } from "./i18n/translations";
 import {
@@ -29,14 +35,18 @@ import {
 import type {
   ApplyResult,
   EngineWarning,
+  PrivacyEntityType,
   ProgressEvent,
   ReplacementRule,
   ScanResult,
+  TableColumnStrategy,
+  TableColumnStrategyInput,
   TaskConfigPayload,
   TaskOptions,
 } from "./types/engine";
 
 const RULES_STORAGE_KEY = "folder-cloak-rules-v1";
+const WHITELIST_STORAGE_KEY = "folder-cloak-whitelist-v1";
 
 const INITIAL_RULES: ReplacementRule[] = [
   { id: "r1", find: "星辰科技有限公司", replace: "主体甲" },
@@ -53,6 +63,16 @@ const INITIAL_OPTIONS: TaskOptions = {
   anonymous_mode: false,
 };
 
+const ALL_PRIVACY_TYPES: PrivacyEntityType[] = [
+  "id_number",
+  "phone",
+  "bank_card",
+  "email",
+  "person",
+  "org",
+  "address",
+];
+
 function loadSavedRules(remember: boolean): ReplacementRule[] {
   if (!remember) return INITIAL_RULES;
   try {
@@ -64,6 +84,14 @@ function loadSavedRules(remember: boolean): ReplacementRule[] {
     // Fallback to default rules
   }
   return INITIAL_RULES;
+}
+
+function loadSavedWhitelist(): string {
+  try {
+    return localStorage.getItem(WHITELIST_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
 }
 
 export default function App() {
@@ -79,6 +107,12 @@ export default function App() {
   );
   const [options, setOptions] = useState<TaskOptions>(INITIAL_OPTIONS);
 
+  // Auto-detect privacy (6-country Layer 1+2 + Large Excel Column Profiling)
+  const [autoDetect, setAutoDetect] = useState(true);
+  const [autoDetectTypes, setAutoDetectTypes] =
+    useState<PrivacyEntityType[]>(ALL_PRIVACY_TYPES);
+  const [whitelistText, setWhitelistText] = useState<string>(loadSavedWhitelist);
+
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<ProgressEvent | null>(null);
   const [liveWarnings, setLiveWarnings] = useState<EngineWarning[]>([]);
@@ -86,9 +120,15 @@ export default function App() {
 
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
   const [excludedPaths, setExcludedPaths] = useState<Set<string>>(new Set());
+  const [columnStrategies, setColumnStrategies] = useState<
+    Record<string, TableColumnStrategy>
+  >({});
+  const [selectedEntityKeys, setSelectedEntityKeys] = useState<Set<string>>(
+    new Set(),
+  );
   const [applyResult, setApplyResult] = useState<ApplyResult | null>(null);
 
-  // Persist custom rules when rememberRules is enabled
+  // Persist custom rules & whitelist locally
   useEffect(() => {
     try {
       if (settings.rememberRules) {
@@ -100,6 +140,14 @@ export default function App() {
       // Ignore storage errors
     }
   }, [rules, settings.rememberRules]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(WHITELIST_STORAGE_KEY, whitelistText);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [whitelistText]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -120,30 +168,80 @@ export default function App() {
     };
   }, []);
 
-  const buildPayload = (): TaskConfigPayload => {
+  const parseWhitelist = (): string[] =>
+    whitelistText
+      .split(/[\n,，;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+  const buildPayload = (includeSmartSelections: boolean): TaskConfigPayload => {
     const cleanSource = sourceDir.trim().replace(/[\\/]+$/, "");
     const suffix = settings.defaultOutputSuffix.trim() || "_masked";
     const resolvedOutput =
       outputDir.trim() || (cleanSource ? `${cleanSource}${suffix}` : undefined);
 
+    const manualRules = rules
+      .filter((r) => r.find.trim().length > 0)
+      .map((r) => ({
+        find: r.find,
+        replace: r.replace,
+        case_sensitive: r.case_sensitive,
+      }));
+
+    // Merge checked auto-detected document entities into apply rules (strictly isolated from Excel column values!)
+    const autoEntityRules: Array<{
+      find: string;
+      replace: string;
+      case_sensitive?: boolean;
+    }> = [];
+    if (includeSmartSelections && scanResult?.detected_entities) {
+      const existingFinds = new Set(manualRules.map((r) => r.find));
+      for (const ent of scanResult.detected_entities) {
+        if (
+          selectedEntityKeys.has(makeEntityKey(ent)) &&
+          !existingFinds.has(ent.value)
+        ) {
+          autoEntityRules.push({
+            find: ent.value,
+            replace: ent.suggested_mask,
+            case_sensitive: false,
+          });
+          existingFinds.add(ent.value);
+        }
+      }
+    }
+
+    const tableStrategiesPayload: TableColumnStrategyInput[] = [];
+    if (includeSmartSelections && scanResult?.table_columns) {
+      for (const col of scanResult.table_columns) {
+        const key = makeColumnKey(col);
+        const strategy = columnStrategies[key] ?? col.default_strategy;
+        tableStrategiesPayload.push({
+          path: col.path,
+          sheet: col.sheet,
+          col_index: col.col_index,
+          entity_type: col.entity_type,
+          strategy,
+        });
+      }
+    }
+
     return {
       source_dir: cleanSource,
       output_dir: resolvedOutput,
-      rules: rules
-        .filter((r) => r.find.trim().length > 0)
-        .map((r) => ({
-          find: r.find,
-          replace: r.replace,
-          case_sensitive: r.case_sensitive,
-        })),
+      rules: [...manualRules, ...autoEntityRules],
       options: {
         ...options,
         anonymous_file_prefix: settings.anonymousFilePrefix || "File_",
         anonymous_dir_prefix: settings.anonymousDirPrefix || "Dir_",
         scanned_pdf_min_chars: settings.scannedPdfMinChars,
         pdf_redact_fallback: settings.pdfRedactFallback || "***",
+        auto_detect: autoDetect,
+        auto_detect_types: autoDetectTypes,
+        whitelist: parseWhitelist(),
       },
       exclude_paths: Array.from(excludedPaths),
+      table_column_strategies: tableStrategiesPayload,
     };
   };
 
@@ -164,10 +262,23 @@ export default function App() {
     setRunning(true);
     try {
       const res = await runEngineScan({
-        ...buildPayload(),
+        ...buildPayload(false),
         exclude_paths: [],
       });
       setScanResult(res);
+
+      // Initialize default column strategies & select all detected entities
+      const initCols: Record<string, TableColumnStrategy> = {};
+      for (const col of res.table_columns ?? []) {
+        initCols[makeColumnKey(col)] = col.default_strategy;
+      }
+      setColumnStrategies(initCols);
+
+      const initEnts = new Set<string>();
+      for (const ent of res.detected_entities ?? []) {
+        initEnts.add(makeEntityKey(ent));
+      }
+      setSelectedEntityKeys(initEnts);
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -184,7 +295,7 @@ export default function App() {
     setApplyResult(null);
     setRunning(true);
     try {
-      const res = await runEngineApply(buildPayload());
+      const res = await runEngineApply(buildPayload(true));
       setApplyResult(res);
       if (settings.autoOpenOutput) {
         openInFileManager(res.output_dir).catch(() => {});
@@ -201,6 +312,58 @@ export default function App() {
       const next = new Set(prev);
       if (next.has(relPath)) next.delete(relPath);
       else next.add(relPath);
+      return next;
+    });
+  };
+
+  const handleTogglePrivacyType = (typeKey: PrivacyEntityType) => {
+    setAutoDetectTypes((prev) =>
+      prev.includes(typeKey)
+        ? prev.filter((tItem) => tItem !== typeKey)
+        : [...prev, typeKey],
+    );
+  };
+
+  const handleSyncSchemaStrategy = (
+    schemaSig: string,
+    colIndex: number,
+    strategy: TableColumnStrategy,
+  ) => {
+    if (!scanResult?.table_columns) return;
+    setColumnStrategies((prev) => {
+      const next = { ...prev };
+      for (const col of scanResult.table_columns ?? []) {
+        if (col.schema_signature === schemaSig && col.col_index === colIndex) {
+          next[makeColumnKey(col)] = strategy;
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleToggleEntity = (key: string) => {
+    setSelectedEntityKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleToggleEntityGroup = (
+    etype: PrivacyEntityType,
+    selectAll: boolean,
+  ) => {
+    if (!scanResult?.detected_entities) return;
+    setSelectedEntityKeys((prev) => {
+      const next = new Set(prev);
+      for (const ent of scanResult.detected_entities ?? []) {
+        if (ent.entity_type === etype) {
+          const k = makeEntityKey(ent);
+          if (selectAll) next.add(k);
+          else next.delete(k);
+        }
+      }
       return next;
     });
   };
@@ -319,6 +482,16 @@ export default function App() {
               onError={setErrorMessage}
             />
 
+            <AutoPrivacyBar
+              enabled={autoDetect}
+              selectedTypes={autoDetectTypes}
+              whitelistText={whitelistText}
+              disabled={running}
+              onToggleEnabled={setAutoDetect}
+              onToggleType={handleTogglePrivacyType}
+              onWhitelistChange={setWhitelistText}
+            />
+
             <RuleEditor
               rules={rules}
               options={options}
@@ -355,12 +528,28 @@ export default function App() {
             </div>
 
             {scanResult && (
-              <PreviewTable
-                scanResult={scanResult}
-                excludedPaths={excludedPaths}
-                disabled={running}
-                onToggleExclude={handleToggleExclude}
-              />
+              <>
+                <SmartPreviewPanel
+                  tableColumns={scanResult.table_columns ?? []}
+                  columnStrategies={columnStrategies}
+                  detectedEntities={scanResult.detected_entities ?? []}
+                  selectedEntityKeys={selectedEntityKeys}
+                  disabled={running}
+                  onChangeColumnStrategy={(colKey, st) =>
+                    setColumnStrategies((prev) => ({ ...prev, [colKey]: st }))
+                  }
+                  onSyncSchemaStrategy={handleSyncSchemaStrategy}
+                  onToggleEntity={handleToggleEntity}
+                  onToggleEntityGroup={handleToggleEntityGroup}
+                />
+
+                <PreviewTable
+                  scanResult={scanResult}
+                  excludedPaths={excludedPaths}
+                  disabled={running}
+                  onToggleExclude={handleToggleExclude}
+                />
+              </>
             )}
 
             {applyResult && (
@@ -379,6 +568,9 @@ export default function App() {
                           meta: applyResult.stats.metadata_cleared,
                           renamed: applyResult.stats.items_renamed,
                         })}
+                        {(applyResult.stats.table_cells_masked ?? 0) > 0
+                          ? ` · 表格列脱敏 ${applyResult.stats.table_cells_masked?.toLocaleString()} 格`
+                          : ""}
                       </p>
                       <p className="mt-1 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
                         {t.mapFileLabel}

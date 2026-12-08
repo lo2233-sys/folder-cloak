@@ -79,6 +79,19 @@ class TaskOptions:
     anonymous_dir_prefix: str = "Dir_"
     scanned_pdf_min_chars: int = 20
     pdf_redact_fallback: str = "***"
+    auto_detect: bool = False
+    auto_detect_types: list[str] = field(
+        default_factory=lambda: [
+            "id_number",
+            "phone",
+            "bank_card",
+            "email",
+            "person",
+            "org",
+            "address",
+        ]
+    )
+    whitelist: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -88,6 +101,7 @@ class TaskConfig:
     rules: list[ReplacementRule] = field(default_factory=list)
     options: TaskOptions = field(default_factory=TaskOptions)
     exclude_paths: set[str] = field(default_factory=set)
+    table_column_strategies: list[dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def from_file(cls, config_path: Path) -> "TaskConfig":
@@ -108,13 +122,29 @@ class TaskConfig:
             output_dir = source_dir.parent / f"{source_dir.name}_masked"
 
         opts_raw = raw.get("options", {}) or {}
-        # Support top-level anonymous_mode shorthand as well as nested options
         anonymous_mode = bool(
             opts_raw.get("anonymous_mode", raw.get("anonymous_mode", False))
         )
         default_case_sensitive = bool(
             opts_raw.get("case_sensitive", raw.get("case_sensitive", False))
         )
+
+        auto_types_raw = opts_raw.get("auto_detect_types")
+        auto_detect_types = (
+            [str(t) for t in auto_types_raw]
+            if isinstance(auto_types_raw, list)
+            else [
+                "id_number",
+                "phone",
+                "bank_card",
+                "email",
+                "person",
+                "org",
+                "address",
+            ]
+        )
+        whitelist_raw = opts_raw.get("whitelist") or raw.get("whitelist") or []
+        whitelist = [str(w).strip() for w in whitelist_raw if str(w).strip()]
 
         options = TaskOptions(
             rename_files=bool(opts_raw.get("rename_files", True)),
@@ -127,6 +157,9 @@ class TaskConfig:
             anonymous_dir_prefix=str(opts_raw.get("anonymous_dir_prefix", "Dir_")),
             scanned_pdf_min_chars=int(opts_raw.get("scanned_pdf_min_chars", 20)),
             pdf_redact_fallback=str(opts_raw.get("pdf_redact_fallback", "***")),
+            auto_detect=bool(opts_raw.get("auto_detect", False)),
+            auto_detect_types=auto_detect_types,
+            whitelist=whitelist,
         )
 
         rules: list[ReplacementRule] = []
@@ -151,12 +184,15 @@ class TaskConfig:
             Path(p).as_posix().lstrip("./") for p in exclude_raw if str(p).strip()
         }
 
+        table_column_strategies = list(raw.get("table_column_strategies", []) or [])
+
         return cls(
             source_dir=source_dir,
             output_dir=output_dir,
             rules=rules,
             options=options,
             exclude_paths=exclude_paths,
+            table_column_strategies=table_column_strategies,
         )
 
     def to_serializable_rules(self) -> list[dict[str, Any]]:

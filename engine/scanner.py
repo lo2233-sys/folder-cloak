@@ -1,4 +1,6 @@
-"""Recursive Dry-Run scanner for filenames, directory names, and document contents."""
+"""Recursive Dry-Run scanner for filenames, directory names, document contents,
+auto-detected 6-country privacy entities, and large Excel column profiling.
+"""
 
 from __future__ import annotations
 
@@ -7,12 +9,15 @@ from pathlib import Path
 from typing import Any
 
 from engine.handlers import SUPPORTED_EXTENSIONS, process_document
+from engine.handlers.text_handler import TEXT_EXTENSIONS, _read_text_with_encoding
+from engine.privacy_detector import PrivacyDetector
 from engine.protocol import (
     TaskConfig,
     emit_progress,
     emit_warning,
 )
 from engine.rules import ReplacementEngine, merge_counts
+from engine.table_profiler import profile_workbook
 
 CLOAK_MAP_FILENAME = "cloak_map.json"
 
@@ -58,6 +63,64 @@ def _preview_name(
     return engine.replace_text(name)
 
 
+def _extract_document_text_for_auto_detect(file_path: Path) -> list[str]:
+    """Extract plain-text chunks from freeform documents for offline privacy detection."""
+    ext = file_path.suffix.lower()
+    chunks: list[str] = []
+    try:
+        if ext in TEXT_EXTENSIONS:
+            content, _ = _read_text_with_encoding(file_path)
+            chunks.append(content)
+        elif ext == ".docx":
+            from docx import Document
+
+            doc = Document(str(file_path))
+            for p in doc.paragraphs:
+                if p.text:
+                    chunks.append(p.text)
+            for table in doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        if cell.text:
+                            chunks.append(cell.text)
+            for sec in doc.sections:
+                for hf in (sec.header, sec.footer):
+                    for p in hf.paragraphs:
+                        if p.text:
+                            chunks.append(p.text)
+        elif ext == ".pptx":
+            from pptx import Presentation
+
+            prs = Presentation(str(file_path))
+            for slide in prs.slides:
+                for shape in slide.shapes:
+                    if getattr(shape, "has_text_frame", False) and shape.text_frame.text:
+                        chunks.append(shape.text_frame.text)
+                    if getattr(shape, "has_table", False):
+                        for row in shape.table.rows:
+                            for cell in row.cells:
+                                if cell.text_frame.text:
+                                    chunks.append(cell.text_frame.text)
+                if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
+                    nt = slide.notes_slide.notes_text_frame.text
+                    if nt:
+                        chunks.append(nt)
+        elif ext == ".pdf":
+            import pymupdf
+
+            doc = pymupdf.open(str(file_path))
+            try:
+                for page in doc:
+                    txt = page.get_text("text") or ""
+                    if txt.strip():
+                        chunks.append(txt)
+            finally:
+                doc.close()
+    except Exception:
+        pass
+    return chunks
+
+
 def scan_directory(config: TaskConfig) -> dict[str, Any]:
     """Perform a non-destructive Dry-Run scan of config.source_dir."""
     source_dir = config.source_dir
@@ -65,6 +128,15 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
         raise FileNotFoundError(f"Source directory does not exist: {source_dir}")
 
     engine = ReplacementEngine(config.rules)
+    detector = (
+        PrivacyDetector(
+            enabled_types=config.options.auto_detect_types,
+            whitelist=config.options.whitelist,
+        )
+        if config.options.auto_detect
+        else None
+    )
+
     files: list[Path] = []
     dirs: list[Path] = []
 
@@ -93,6 +165,10 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
     total_rule_hits: dict[str, int] = {}
     warnings_summary: list[dict[str, Any]] = []
 
+    table_columns: list[dict[str, Any]] = []
+    # (entity_type, value) -> {entity_type, value, suggested_mask, country, count, files: set}
+    entity_agg: dict[tuple[str, str], dict[str, Any]] = {}
+
     # 1. Scan directory names
     for idx, d_path in enumerate(dirs, start=1):
         rel = _rel_posix(d_path, source_dir)
@@ -113,7 +189,7 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
         processed += 1
         emit_progress("scan", processed, total_items, path=rel, message="扫描目录")
 
-    # 2. Scan filenames and document contents
+    # 2. Scan filenames, document contents, table column profiles, and auto-detected entities
     for idx, f_path in enumerate(files, start=1):
         rel = _rel_posix(f_path, source_dir)
         new_name, name_hits = _preview_name(
@@ -140,6 +216,53 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
                     "path": rel,
                 }
                 file_warnings.append(warn)
+
+        # Auto-detect privacy: fast column profiling for Excel; deduplicated entities for docs
+        if detector is not None and config.options.replace_content:
+            if ext in {".xlsx", ".xlsm"}:
+                try:
+                    col_profiles, free_chunks = profile_workbook(
+                        f_path,
+                        rel,
+                        enabled_types=set(config.options.auto_detect_types),
+                    )
+                    for cp in col_profiles:
+                        table_columns.append(cp.to_dict())
+                    for chunk in free_chunks:
+                        for ent in detector.extract(chunk):
+                            key = (ent.entity_type, ent.value)
+                            item = entity_agg.get(key)
+                            if item is None:
+                                entity_agg[key] = {
+                                    "entity_type": ent.entity_type,
+                                    "value": ent.value,
+                                    "suggested_mask": ent.suggested_mask,
+                                    "country": ent.country,
+                                    "count": 1,
+                                    "files": {rel},
+                                }
+                            else:
+                                item["count"] += 1
+                                item["files"].add(rel)
+                except Exception:
+                    pass
+            elif ext in SUPPORTED_EXTENSIONS:
+                for chunk in _extract_document_text_for_auto_detect(f_path):
+                    for ent in detector.extract(chunk):
+                        key = (ent.entity_type, ent.value)
+                        item = entity_agg.get(key)
+                        if item is None:
+                            entity_agg[key] = {
+                                "entity_type": ent.entity_type,
+                                "value": ent.value,
+                                "suggested_mask": ent.suggested_mask,
+                                "country": ent.country,
+                                "count": 1,
+                                "files": {rel},
+                            }
+                        else:
+                            item["count"] += 1
+                            item["files"].add(rel)
 
         for w in file_warnings:
             w_with_path = {"path": rel, **w}
@@ -172,6 +295,21 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
         processed += 1
         emit_progress("scan", processed, total_items, path=rel, message="扫描文件")
 
+    detected_entities = [
+        {
+            "entity_type": item["entity_type"],
+            "value": item["value"],
+            "suggested_mask": item["suggested_mask"],
+            "country": item["country"],
+            "count": item["count"],
+            "file_count": len(item["files"]),
+        }
+        for item in sorted(
+            entity_agg.values(),
+            key=lambda x: (x["entity_type"], -x["count"], x["value"]),
+        )
+    ]
+
     return {
         "source_dir": str(source_dir),
         "output_dir": str(config.output_dir),
@@ -182,8 +320,12 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
             "files_with_hits": len(file_previews),
             "total_warnings": len(warnings_summary),
             "hits_by_rule": total_rule_hits,
+            "table_columns_detected": len(table_columns),
+            "entities_detected": len(detected_entities),
         },
         "dirs": dir_previews,
         "files": file_previews,
+        "table_columns": table_columns,
+        "detected_entities": detected_entities,
         "warnings": warnings_summary,
     }

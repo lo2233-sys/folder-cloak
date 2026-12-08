@@ -101,10 +101,59 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
     warnings_summary: list[dict[str, Any]] = []
     file_stats: dict[str, dict[str, Any]] = {}
 
+    # Group per-file table column strategies (strictly isolated from global rules)
+    col_strategies_by_file: dict[str, list[dict[str, Any]]] = {}
+    for item in config.table_column_strategies:
+        p = str(item.get("path", "")).lstrip("./")
+        if p:
+            col_strategies_by_file.setdefault(p, []).append(item)
+    consistent_code_maps: dict[str, dict[str, str]] = {}
+    table_cells_masked = 0
+
     total_docs = len(all_files)
     for idx, f_path in enumerate(all_files, start=1):
         rel = _rel_posix(f_path, out_root)
         ext = f_path.suffix.lower()
+
+        # Apply table column strategies first for large Excel files
+        if ext in {".xlsx", ".xlsm"} and rel in col_strategies_by_file:
+            from engine.table_profiler import apply_workbook_column_strategies
+
+            try:
+                masked_cnt, col_warnings = apply_workbook_column_strategies(
+                    f_path,
+                    col_strategies_by_file[rel],
+                    consistent_code_maps,
+                )
+                table_cells_masked += masked_cnt
+                if masked_cnt > 0:
+                    files_modified_count += 1
+                for w in col_warnings:
+                    w_with_path = {"path": rel, **w}
+                    warnings_summary.append(w_with_path)
+                    emit_warning(
+                        code=w.get("code", "warning"),
+                        message=w.get("message", ""),
+                        path=rel,
+                        **{
+                            k: v
+                            for k, v in w.items()
+                            if k not in {"code", "message", "path"}
+                        },
+                    )
+            except Exception as exc:
+                warn = {
+                    "code": "table_column_apply_error",
+                    "message": f"表格列脱敏失败: {exc}",
+                    "path": rel,
+                }
+                warnings_summary.append(warn)
+                emit_warning(
+                    code="table_column_apply_error",
+                    message=warn["message"],
+                    path=rel,
+                )
+
         if ext in SUPPORTED_EXTENSIONS and (opts.replace_content or opts.clear_metadata):
             try:
                 res = process_document(f_path, engine, opts, dry_run=False)
@@ -249,6 +298,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
             "anonymous_mode": opts.anonymous_mode,
         },
         "rules": config.to_serializable_rules(),
+        "consistent_code_maps": consistent_code_maps,
         "rename_operations": rename_operations,
         "path_mappings": final_path_mappings,
         "stats": {
@@ -256,6 +306,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
             "files_modified": files_modified_count,
             "metadata_cleared": metadata_cleared_count,
             "items_renamed": len(rename_operations),
+            "table_cells_masked": table_cells_masked,
             "content_hits_by_rule": content_hits_total,
             "name_hits_by_rule": name_hits_total,
             "total_warnings": len(warnings_summary),
@@ -392,21 +443,34 @@ def restore_task(
             message="还原文件与目录名称",
         )
 
-    # Optionally reverse-replace text in reversible Office documents (.docx/.xlsx/.pptx)
+    # Optionally reverse-replace text in reversible Office/text docs & consistent_code columns
     content_restored_files = 0
     rules_raw = map_data.get("rules", []) or []
+    code_maps_raw = map_data.get("consistent_code_maps", {}) or {}
     options_raw = map_data.get("options", {}) or {}
 
-    if restore_content and options_raw.get("replace_content", True) and rules_raw:
-        forward_rules = [
-            ReplacementRule(
-                find=r["find"],
-                replace=r["replace"],
-                case_sensitive=bool(r.get("case_sensitive", False)),
-            )
-            for r in rules_raw
-            if r.get("find")
-        ]
+    forward_rules = [
+        ReplacementRule(
+            find=r["find"],
+            replace=r["replace"],
+            case_sensitive=bool(r.get("case_sensitive", False)),
+        )
+        for r in rules_raw
+        if r.get("find")
+    ]
+    for _etype, mapping in code_maps_raw.items():
+        if isinstance(mapping, dict):
+            for orig_val, code_val in mapping.items():
+                if orig_val and code_val:
+                    forward_rules.append(
+                        ReplacementRule(
+                            find=str(orig_val),
+                            replace=str(code_val),
+                            case_sensitive=True,
+                        )
+                    )
+
+    if restore_content and options_raw.get("replace_content", True) and forward_rules:
         reverse_engine = ReplacementEngine(forward_rules).build_reverse_engine()
         restore_opts = TaskOptions(
             rename_files=False,

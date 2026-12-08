@@ -1,0 +1,244 @@
+"""Pytest suite for 6-country offline privacy detection and large Excel column profiling."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from openpyxl import Workbook, load_workbook
+
+from engine.privacy_detector import (
+    PrivacyDetector,
+    verify_cn_id,
+    verify_es_dni_nie,
+    verify_fr_nir,
+    verify_iban,
+    verify_jp_mynumber,
+    verify_kr_rrn,
+    verify_luhn,
+    verify_us_ssn,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _run_cli(*args: str) -> tuple[int, list[dict[str, Any]], str]:
+    proc = subprocess.run(
+        [sys.executable, "-m", "engine.cli", *args],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    events: list[dict[str, Any]] = []
+    for line in proc.stdout.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        events.append(json.loads(line))
+    return proc.returncode, events, proc.stderr
+
+
+def test_six_country_checksum_validators_and_false_positive_rejection() -> None:
+    # 1. China 18-digit Resident ID (ISO 7064 Mod 11-2)
+    assert verify_cn_id("11010519491231002X") is True
+    assert verify_cn_id("110105194912310021") is False  # bad checksum
+    assert verify_cn_id("999999202601011234") is False  # order number, not ID
+
+    # 2. US SSN
+    assert verify_us_ssn("123-45-6789") is True
+    assert verify_us_ssn("000-45-6789") is False
+    assert verify_us_ssn("666-45-6789") is False
+
+    # 3. Japan My Number (12 digits with valid check digit)
+    # 12345678901 -> check digit = 8
+    assert verify_jp_mynumber("1234-5678-9018") is True
+    assert verify_jp_mynumber("1234-5678-9010") is False
+
+    # 4. Korea RRN (13 digits with valid checksum)
+    # 900101-1234568 -> weighted sum check
+    assert verify_kr_rrn("900101-1234568") is True
+    assert verify_kr_rrn("900101-1234569") is False
+
+    # 5. Spain DNI / NIE (Mod-23)
+    assert verify_es_dni_nie("12345678Z") is True
+    assert verify_es_dni_nie("12345678A") is False
+
+    # 6. France NIR / INSEE (Mod-97)
+    # 1850578006084 % 97 = 61 -> key = 97 - 61 = 36
+    assert verify_fr_nir("185057800608491") is True
+    assert verify_fr_nir("185057800608499") is False
+
+    # 7. Universal Bank Card (Luhn) & IBAN (Mod-97)
+    assert verify_luhn("4532-0151-1283-0366") is True
+    assert verify_luhn("4532-0151-1283-0367") is False
+    assert verify_iban("DE89 3704 0044 0532 0130 00") is True
+    assert verify_iban("DE89 3704 0044 0532 0130 99") is False
+
+
+def test_cross_language_mixed_document_privacy_detection() -> None:
+    """Even in a Chinese document, privacy data from all 6 countries must be caught."""
+    mixed_text = """
+    跨国项目汇总（中文翻译稿）：
+    中方联系人：张三丰，手机 13812345678，身份证 11010519491231002X，单位：星辰科技有限公司
+    美方代表 Name: John Smith，SSN: 123-45-6789，邮箱 john.smith@acme-global.com
+    日方代表 氏名：山田太郎，マイナンバー 1234-5678-9018，手机 090-1234-5678，会社：ソニー株式会社
+    韩方代表 성명: 김철수，居民登录号 900101-1234568，手机 010-1234-5678
+    西班牙 DNI: 12345678Z，法国社保号 NIR: 185057800608491
+    付款账号 IBAN: DE89 3704 0044 0532 0130 00
+    白名单测试：星辰测试白名单有限公司
+    """
+    detector = PrivacyDetector(whitelist=["星辰测试白名单有限公司"])
+    entities = detector.extract(mixed_text)
+    values = {e.value for e in entities}
+
+    assert "11010519491231002X" in values
+    assert "13812345678" in values
+    assert "123-45-6789" in values
+    assert "john.smith@acme-global.com" in values
+    assert "1234-5678-9018" in values
+    assert "900101-1234568" in values
+    assert "12345678Z" in values
+    assert "185057800608491" in values
+    assert "DE89 3704 0044 0532 0130 00" in values
+    assert "张三丰" in values
+    assert "John Smith" in values
+    assert "星辰科技有限公司" in values
+    # Whitelisted org must NOT be flagged
+    assert "星辰测试白名单有限公司" not in values
+
+
+def test_large_excel_column_profiling_and_four_strategies(tmp_path: Path) -> None:
+    """Profile a 1,500-row Excel workbook in milliseconds and test all 4 column strategies + restore."""
+    src_dir = tmp_path / "大表格测试"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    xlsx_path = src_dir / "员工台账.xlsx"
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "人员名单"
+    ws.append(["工号", "姓名", "手机号", "身份证号", "银行卡号", "公开备注"])
+
+    # Generate 1,500 rows + 1 formula row to test formula protection
+    for i in range(1, 1501):
+        name = "张三丰" if i % 2 == 0 else "李明华"
+        ws.append(
+            [
+                f"EMP{i:04d}",
+                name,
+                f"1380013{i:04d}",
+                "11010519491231002X",
+                "4532015112830366",
+                "普通记录",
+            ]
+        )
+    # Add a formula in column B on the last row to verify formula protection
+    ws["B1502"] = '=IF(A1502="EMP0001","张三丰","其他")'
+    wb.save(str(xlsx_path))
+    wb.close()
+
+    cfg_path = tmp_path / "scan_task.json"
+    out_dir = tmp_path / "masked_table"
+    restored_dir = tmp_path / "restored_table"
+
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [],
+                "options": {
+                    "auto_detect": True,
+                    "rename_files": False,
+                    "rename_dirs": False,
+                    "replace_content": True,
+                    "clear_metadata": True,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Fast Dry-Run Scan
+    t0 = time.perf_counter()
+    rc, scan_events, stderr = _run_cli("scan", "--config", str(cfg_path))
+    elapsed = time.perf_counter() - t0
+    assert rc == 0, f"scan failed: {stderr}"
+    assert elapsed < 10.0, f"Column profiling too slow: {elapsed:.2f}s"
+
+    scan_res = next(e for e in scan_events if e["type"] == "result")["data"]
+    cols = scan_res["table_columns"]
+    detected_headers = {c["header"]: c["entity_type"] for c in cols}
+    assert detected_headers["姓名"] == "person"
+    assert detected_headers["手机号"] == "phone"
+    assert detected_headers["身份证号"] == "id_number"
+    assert detected_headers["银行卡号"] == "bank_card"
+    assert "工号" not in detected_headers
+
+    # 2. Apply with all 4 strategies:
+    # B(姓名)=consistent_code, C(手机号)=partial_mask, D(身份证号)=clear_column, E(银行卡号)=skip
+    apply_cfg = {
+        "source_dir": str(src_dir),
+        "output_dir": str(out_dir),
+        "rules": [],
+        "options": {
+            "rename_files": False,
+            "rename_dirs": False,
+            "replace_content": True,
+            "clear_metadata": True,
+        },
+        "table_column_strategies": [
+            {"path": "员工台账.xlsx", "sheet": "人员名单", "col_index": 2, "entity_type": "person", "strategy": "consistent_code"},
+            {"path": "员工台账.xlsx", "sheet": "人员名单", "col_index": 3, "entity_type": "phone", "strategy": "partial_mask"},
+            {"path": "员工台账.xlsx", "sheet": "人员名单", "col_index": 4, "entity_type": "id_number", "strategy": "clear_column"},
+            {"path": "员工台账.xlsx", "sheet": "人员名单", "col_index": 5, "entity_type": "bank_card", "strategy": "skip"},
+        ],
+    }
+    apply_cfg_path = tmp_path / "apply_task.json"
+    apply_cfg_path.write_text(json.dumps(apply_cfg, ensure_ascii=False), encoding="utf-8")
+
+    rc, apply_events, stderr = _run_cli("apply", "--config", str(apply_cfg_path))
+    assert rc == 0, f"apply failed: {stderr}"
+
+    # Verify formula warning emitted
+    warn_codes = {e["code"] for e in apply_events if e["type"] == "warning"}
+    assert "xlsx_column_formula_skipped" in warn_codes
+
+    # Verify output cells & pure text format '@'
+    out_wb = load_workbook(str(out_dir / "员工台账.xlsx"), data_only=False)
+    try:
+        out_ws = out_wb["人员名单"]
+        # Consistent code: row 2 (李明华) and row 4 (李明华) get same code; row 3 (张三丰) gets another
+        assert out_ws["B2"].value == out_ws["B4"].value
+        assert out_ws["B2"].value != out_ws["B3"].value
+        assert str(out_ws["B2"].value).startswith("Person_")
+        assert out_ws["B2"].number_format == "@"
+        # Formula preserved!
+        assert out_ws["B1502"].value.startswith("=")
+        # Partial mask on phone
+        assert "****" in str(out_ws["C2"].value)
+        assert out_ws["C2"].number_format == "@"
+        # Clear column on ID
+        assert out_ws["D2"].value in ("", None)
+        # Skip on bank card
+        assert str(out_ws["E2"].value) == "4532015112830366"
+    finally:
+        out_wb.close()
+
+    # 3. Verify 100% restoration of consistent_code column via cloak_map.json
+    rc, _, stderr = _run_cli(
+        "restore", "--map", str(out_dir / "cloak_map.json"), "--target", str(restored_dir)
+    )
+    assert rc == 0, f"restore failed: {stderr}"
+    r_wb = load_workbook(str(restored_dir / "员工台账.xlsx"), data_only=False)
+    try:
+        r_ws = r_wb["人员名单"]
+        assert r_ws["B2"].value == "李明华"
+        assert r_ws["B3"].value == "张三丰"
+    finally:
+        r_wb.close()

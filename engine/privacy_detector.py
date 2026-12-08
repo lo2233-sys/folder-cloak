@@ -1,0 +1,405 @@
+"""6-Country Offline Privacy Detector (Layer 1: Regex + Math Checksums, Layer 2: Heuristics).
+
+100% local, zero network calls, zero heavy ML frameworks.
+Supports: China (zh-CN), US/UK (en), Japan (ja), Korea (ko), Spain/LatAm (es), France (fr),
+plus universal formats (Email, Luhn Bank Cards, IBAN Mod-97, IPv4).
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from datetime import date
+from typing import Iterable
+
+ALL_ENTITY_TYPES: tuple[str, ...] = (
+    "id_number",
+    "phone",
+    "bank_card",
+    "email",
+    "person",
+    "org",
+    "address",
+)
+
+
+@dataclass(slots=True)
+class DetectedEntity:
+    entity_type: str
+    value: str
+    suggested_mask: str
+    country: str = "global"
+
+
+# ---------------------------------------------------------------------------
+# Layer 1: Mathematical Checksum Validators (eliminate false positives)
+# ---------------------------------------------------------------------------
+
+
+def verify_cn_id(value: str) -> bool:
+    """Validate 18-digit Chinese Resident ID (ISO 7064 Mod 11-2 + valid birth date)."""
+    s = value.strip().upper()
+    if len(s) != 18 or not s[:17].isdigit():
+        return False
+    # Province code sanity check (11-65, 71, 81, 82)
+    prov = int(s[:2])
+    if prov < 11 or prov > 82:
+        return False
+    try:
+        y, m, d = int(s[6:10]), int(s[10:12]), int(s[12:14])
+        if not (1900 <= y <= 2030):
+            return False
+        date(y, m, d)
+    except ValueError:
+        return False
+
+    weights = (7, 9, 10, 5, 8, 4, 2, 1, 6, 3, 7, 9, 10, 5, 8, 4, 2)
+    check_chars = "10X98765432"
+    total = sum(int(s[i]) * weights[i] for i in range(17))
+    return check_chars[total % 11] == s[17]
+
+
+def verify_luhn(value: str) -> bool:
+    """Validate 13-19 digit credit/debit card numbers using the Luhn algorithm."""
+    digits = re.sub(r"[\s-]", "", value)
+    if not digits.isdigit() or not (13 <= len(digits) <= 19):
+        return False
+    # Reject all-identical digits like 0000000000000000
+    if len(set(digits)) == 1:
+        return False
+    # Common card prefixes: 3 (Amex), 4 (Visa), 5 (MC), 6 (UnionPay/Discover)
+    if digits[0] not in {"3", "4", "5", "6"}:
+        return False
+
+    total = 0
+    reverse_digits = digits[::-1]
+    for idx, ch in enumerate(reverse_digits):
+        n = int(ch)
+        if idx % 2 == 1:
+            n *= 2
+            if n > 9:
+                n -= 9
+        total += n
+    return total % 10 == 0
+
+
+def verify_iban(value: str) -> bool:
+    """Validate International Bank Account Number (ISO 13616 Mod-97)."""
+    s = re.sub(r"\s+", "", value).upper()
+    if not (15 <= len(s) <= 34) or not re.match(r"^[A-Z]{2}\d{2}[A-Z0-9]+$", s):
+        return False
+    rearranged = s[4:] + s[:4]
+    numeric = "".join(str(ord(c) - 55) if c.isalpha() else c for c in rearranged)
+    return int(numeric) % 97 == 1
+
+
+def verify_us_ssn(value: str) -> bool:
+    """Validate US Social Security Number format and disallowed ranges."""
+    m = re.match(r"^(\d{3})-(\d{2})-(\d{4})$", value.strip())
+    if not m:
+        return False
+    area, group, serial = int(m.group(1)), int(m.group(2)), int(m.group(3))
+    if area in {0, 666} or area >= 900 or group == 0 or serial == 0:
+        return False
+    return True
+
+
+def verify_jp_mynumber(value: str) -> bool:
+    """Validate 12-digit Japanese My Number (Individual Number) check digit."""
+    digits = re.sub(r"[\s-]", "", value)
+    if len(digits) != 12 or not digits.isdigit():
+        return False
+    p = [int(c) for c in digits[:11]][::-1]
+    total = 0
+    for idx, digit in enumerate(p, start=1):
+        q = idx + 1 if idx <= 6 else idx - 5
+        total += digit * q
+    rem = total % 11
+    expected = 0 if rem <= 1 else 11 - rem
+    return expected == int(digits[11])
+
+
+def verify_kr_rrn(value: str) -> bool:
+    """Validate 13-digit Korean Resident Registration Number (RRN)."""
+    m = re.match(r"^(\d{6})-?([1-4]\d{6})$", value.strip())
+    if not m:
+        return False
+    digits = m.group(1) + m.group(2)
+    try:
+        mm, dd = int(digits[2:4]), int(digits[4:6])
+        if not (1 <= mm <= 12 and 1 <= dd <= 31):
+            return False
+    except ValueError:
+        return False
+    weights = (2, 3, 4, 5, 6, 7, 8, 9, 2, 3, 4, 5)
+    total = sum(int(digits[i]) * weights[i] for i in range(12))
+    expected = (11 - (total % 11)) % 10
+    return expected == int(digits[12])
+
+
+def verify_es_dni_nie(value: str) -> bool:
+    """Validate Spanish DNI / NIE (Mod-23 check letter)."""
+    s = re.sub(r"[\s-]", "", value).upper()
+    if not re.match(r"^[XYZ\d]\d{7}[A-Z]$", s):
+        return False
+    prefix_map = {"X": "0", "Y": "1", "Z": "2"}
+    num_str = prefix_map.get(s[0], s[0]) + s[1:8]
+    letters = "TRWAGMYFPDXBNJZSQVHLCKE"
+    return letters[int(num_str) % 23] == s[8]
+
+
+def verify_fr_nir(value: str) -> bool:
+    """Validate French INSEE / NIR social security number (13 digits + Mod-97 key)."""
+    s = re.sub(r"[\s-]", "", value).upper()
+    if len(s) != 15 or s[0] not in {"1", "2"}:
+        return False
+    # Handle Corsica 2A / 2B
+    body = s[:13].replace("2A", "19").replace("2B", "18")
+    key = s[13:15]
+    if not (body.isdigit() and key.isdigit()):
+        return False
+    expected = 97 - (int(body) % 97)
+    return expected == int(key)
+
+
+# ---------------------------------------------------------------------------
+# Format-Preserving Partial Masking
+# ---------------------------------------------------------------------------
+
+
+def format_partial_mask(value: str, entity_type: str) -> str:
+    """Produce a human-readable, format-preserving partial mask."""
+    s = value.strip()
+    if not s:
+        return s
+
+    if entity_type == "person":
+        if len(s) <= 1:
+            return "*"
+        if len(s) == 2:
+            return s[0] + "*"
+        # Multi-word Western name
+        if " " in s:
+            parts = s.split()
+            return " ".join(p[0] + "*" * max(2, len(p) - 1) for p in parts if p)
+        return s[0] + "*" * (len(s) - 2) + s[-1]
+
+    if entity_type == "phone":
+        digits = re.sub(r"\D", "", s)
+        if len(digits) == 11 and digits.startswith("1"):
+            return f"{digits[:3]}****{digits[-4:]}"
+        if len(digits) >= 7:
+            return f"{s[:3]}****{s[-4:]}"
+        return "***"
+
+    if entity_type == "id_number":
+        if len(s) == 18:
+            return f"{s[:6]}********{s[-4:]}"
+        if len(s) >= 8:
+            return f"{s[:3]}{'*' * (len(s) - 6)}{s[-3:]}"
+        return "****"
+
+    if entity_type == "bank_card":
+        compact = re.sub(r"[\s-]", "", s)
+        if len(compact) >= 10:
+            return f"{compact[:4]}{'*' * (len(compact) - 8)}{compact[-4:]}"
+        return "****"
+
+    if entity_type == "email":
+        if "@" in s:
+            local, domain = s.split("@", 1)
+            prefix = local[0] if local else "*"
+            return f"{prefix}***@{domain}"
+        return "***@***"
+
+    if entity_type == "org":
+        if len(s) >= 6:
+            return f"{s[:2]}****{s[-2:]}"
+        if len(s) >= 3:
+            return f"{s[0]}**{s[-1]}"
+        return "***"
+
+    if entity_type == "address":
+        keep = min(6, max(2, len(s) // 3))
+        return f"{s[:keep]}****"
+
+    return "***"
+
+
+# ---------------------------------------------------------------------------
+# Compiled Patterns (6 Countries + Universal)
+# ---------------------------------------------------------------------------
+
+_RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_RE_CN_ID = re.compile(r"(?<!\d)[1-8]\d{16}[\dXx](?!\d)")
+_RE_CN_PHONE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
+_RE_JP_PHONE = re.compile(r"(?<!\d)(?:\+?81[-\s]?)?0[789]0[-\s]?\d{4}[-\s]?\d{4}(?!\d)")
+_RE_KR_PHONE = re.compile(r"(?<!\d)(?:\+?82[-\s]?)?010[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)")
+_RE_FR_PHONE = re.compile(r"(?<!\d)(?:\+33[-\s]?|0)[67](?:[-\s.]?\d{2}){4}(?!\d)")
+_RE_US_PHONE = re.compile(r"(?<!\d)(?:\+1[-\s]?)?(?:\(\d{3}\)|\d{3})[-\s.]\d{3}[-\s.]\d{4}(?!\d)")
+_RE_US_SSN = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
+_RE_KR_RRN = re.compile(r"(?<!\d)\d{6}-[1-4]\d{6}(?!\d)")
+_RE_ES_DNI = re.compile(r"\b[XYZ\d]\d{7}-?[A-Za-z]\b")
+_RE_FR_NIR = re.compile(r"(?<!\d)[12]\s?\d{2}\s?\d{2}\s?(?:\d{2}|2[AB])\s?\d{3}\s?\d{3}\s?\d{2}(?!\d)")
+_RE_JP_MYNUMBER = re.compile(r"(?<!\d)\d{4}-\d{4}-\d{4}(?!\d)")
+_RE_BANK_CARD = re.compile(r"(?<!\d)(?:[3456]\d{3}[-\s]?\d{4}[-\s]?\d{4}[-\s]?\d{1,7})(?!\d)")
+_RE_IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,7}(?:\s?[A-Z0-9]{1,4})?\b")
+
+# Layer 2: Multi-language Organizations
+_RE_CN_ORG = re.compile(
+    r"[\u4e00-\u9fa5]{2,18}(?:有限责任公司|股份有限公司|科技有限公司|集团有限公司|有限公司|研究院|医院|律师事务所|会计师事务所|银行|学校|大学|管理局|委员会)"
+)
+_RE_JP_ORG = re.compile(
+    r"(?:株式会社[\u3040-\u30ff\u4e00-\u9fa5A-Za-z0-9]{2,16}|[\u3040-\u30ff\u4e00-\u9fa5A-Za-z0-9]{2,16}(?:株式会社|有限会社|合同会社))"
+)
+_RE_KR_ORG = re.compile(
+    r"(?:주식회사\s?[\uac00-\ud7a3A-Za-z0-9]{2,14}|\(주\)\s?[\uac00-\ud7a3A-Za-z0-9]{2,14}|[\uac00-\ud7a3A-Za-z0-9]{2,14}\s?주식회사)"
+)
+_RE_WESTERN_ORG = re.compile(
+    r"\b[A-Z][A-Za-z0-9&.\-]{1,24}(?:\s+[A-Z][A-Za-z0-9&.\-]{1,24}){0,3}\s+(?:Inc\.|LLC|Ltd\.|Corp\.|Corporation|GmbH|S\.L\.|S\.A\.|SARL|SAS|EURL)\b"
+)
+
+# Layer 2: Multi-language Labeled Person Names
+_RE_CN_LABELED_NAME = re.compile(
+    r"(?:姓名|联系人|负责人|法人|经办人|签字|签署人|客户代表|汇报人)\s*[：:]\s*([\u4e00-\u9fa5]{2,4})"
+)
+_RE_JP_LABELED_NAME = re.compile(
+    r"(?:氏名|担当者|代表者)\s*[：:]\s*([\u4e00-\u9fa5\u3040-\u30ff]{2,8})"
+)
+_RE_KR_LABELED_NAME = re.compile(
+    r"(?:성명|이름|담당자|대표자)\s*[：:]\s*([\uac00-\ud7a3]{2,4})"
+)
+_RE_WESTERN_LABELED_NAME = re.compile(
+    r"(?:Name|Full Name|Contact|Prepared by|Nombre|Contacto|Nom|Prénom)\s*:\s*([A-ZÀ-Ý][a-zà-ÿ]+(?:\s+[A-ZÀ-Ý][a-zà-ÿ]+){1,2})"
+)
+
+# Layer 2: Multi-language Addresses
+_RE_CN_ADDRESS = re.compile(
+    r"[\u4e00-\u9fa5]{2,6}(?:省|市|自治区)[\u4e00-\u9fa50-9\-]{2,24}(?:区|县|路|街|道|巷|号|栋|室)"
+)
+_RE_JP_POSTAL_ADDR = re.compile(
+    r"〒?\d{3}-\d{4}\s*[\u4e00-\u9fa5\u3040-\u30ff0-9\-－]{4,30}"
+)
+
+
+class PrivacyDetector:
+    """Offline 2-layer privacy entity extractor supporting 6 country ecosystems."""
+
+    def __init__(
+        self,
+        enabled_types: Iterable[str] | None = None,
+        whitelist: Iterable[str] | None = None,
+    ) -> None:
+        self.enabled_types: set[str] = (
+            set(enabled_types) if enabled_types is not None else set(ALL_ENTITY_TYPES)
+        )
+        self.whitelist: set[str] = {
+            w.strip().lower() for w in (whitelist or []) if w and w.strip()
+        }
+
+    def _is_whitelisted(self, value: str) -> bool:
+        return value.strip().lower() in self.whitelist
+
+    def extract(self, text: str) -> list[DetectedEntity]:
+        """Extract all validated privacy entities from a text block."""
+        if not text:
+            return []
+
+        found: list[DetectedEntity] = []
+        seen_spans: set[tuple[str, str]] = set()
+
+        def _add(etype: str, raw: str, country: str = "global") -> None:
+            val = raw.strip()
+            if not val or etype not in self.enabled_types or self._is_whitelisted(val):
+                return
+            key = (etype, val)
+            if key in seen_spans:
+                return
+            seen_spans.add(key)
+            found.append(
+                DetectedEntity(
+                    entity_type=etype,
+                    value=val,
+                    suggested_mask=format_partial_mask(val, etype),
+                    country=country,
+                )
+            )
+
+        # 1. Email (universal)
+        if "email" in self.enabled_types:
+            for m in _RE_EMAIL.finditer(text):
+                _add("email", m.group(0), "global")
+
+        # 2. ID Numbers (6 countries with checksum validation)
+        if "id_number" in self.enabled_types:
+            for m in _RE_CN_ID.finditer(text):
+                if verify_cn_id(m.group(0)):
+                    _add("id_number", m.group(0), "CN")
+            for m in _RE_US_SSN.finditer(text):
+                if verify_us_ssn(m.group(0)):
+                    _add("id_number", m.group(0), "US")
+            for m in _RE_KR_RRN.finditer(text):
+                if verify_kr_rrn(m.group(0)):
+                    _add("id_number", m.group(0), "KR")
+            for m in _RE_ES_DNI.finditer(text):
+                if verify_es_dni_nie(m.group(0)):
+                    _add("id_number", m.group(0), "ES")
+            for m in _RE_FR_NIR.finditer(text):
+                if verify_fr_nir(m.group(0)):
+                    _add("id_number", m.group(0), "FR")
+            for m in _RE_JP_MYNUMBER.finditer(text):
+                if verify_jp_mynumber(m.group(0)):
+                    _add("id_number", m.group(0), "JP")
+
+        # 3. Bank Cards & IBAN (Luhn & Mod-97 validated)
+        if "bank_card" in self.enabled_types:
+            for m in _RE_BANK_CARD.finditer(text):
+                if verify_luhn(m.group(0)):
+                    _add("bank_card", m.group(0), "global")
+            for m in _RE_IBAN.finditer(text):
+                if verify_iban(m.group(0)):
+                    _add("bank_card", m.group(0), "EU")
+
+        # 4. Phone Numbers (6 countries)
+        if "phone" in self.enabled_types:
+            for m in _RE_CN_PHONE.finditer(text):
+                _add("phone", m.group(0), "CN")
+            for m in _RE_JP_PHONE.finditer(text):
+                _add("phone", m.group(0), "JP")
+            for m in _RE_KR_PHONE.finditer(text):
+                _add("phone", m.group(0), "KR")
+            for m in _RE_FR_PHONE.finditer(text):
+                _add("phone", m.group(0), "FR")
+            for m in _RE_US_PHONE.finditer(text):
+                _add("phone", m.group(0), "US")
+
+        # 5. Organizations (Layer 2 multi-language suffixes)
+        if "org" in self.enabled_types:
+            for m in _RE_CN_ORG.finditer(text):
+                _add("org", m.group(0), "CN")
+            for m in _RE_JP_ORG.finditer(text):
+                _add("org", m.group(0), "JP")
+            for m in _RE_KR_ORG.finditer(text):
+                _add("org", m.group(0), "KR")
+            for m in _RE_WESTERN_ORG.finditer(text):
+                _add("org", m.group(0), "global")
+
+        # 6. Labeled Person Names (Layer 2 context anchors)
+        if "person" in self.enabled_types:
+            for m in _RE_CN_LABELED_NAME.finditer(text):
+                _add("person", m.group(1), "CN")
+            for m in _RE_JP_LABELED_NAME.finditer(text):
+                _add("person", m.group(1), "JP")
+            for m in _RE_KR_LABELED_NAME.finditer(text):
+                _add("person", m.group(1), "KR")
+            for m in _RE_WESTERN_LABELED_NAME.finditer(text):
+                _add("person", m.group(1), "global")
+
+        # 7. Addresses (Layer 2 patterns)
+        if "address" in self.enabled_types:
+            for m in _RE_CN_ADDRESS.finditer(text):
+                _add("address", m.group(0), "CN")
+            for m in _RE_JP_POSTAL_ADDR.finditer(text):
+                _add("address", m.group(0), "JP")
+
+        return found
