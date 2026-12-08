@@ -1,0 +1,32 @@
+{
+  "source_dir": "./demo_source",
+  "output_dir": "./masked_dir",
+  "rules": [
+    {
+      "find": "星辰科技有限公司",
+      "replace": "主体甲"
+    },
+    {
+      "find": "星辰科技",
+      "replace": "公司甲"
+    },
+    {
+      "find": "张三丰",
+      "replace": "人物A"
+    },
+    {
+      "find": "ACME_SECRET",
+      "replace": "PROJECT_X",
+      "case_sensitive": false
+    }
+  ],
+  "options": {
+    "rename_files": true,
+    "rename_dirs": true,
+    "replace_content": true,
+    "clear_metadata": true,
+    "case_sensitive": false,
+    "anonymous_mode": false
+  },
+  "exclude_paths": []
+}

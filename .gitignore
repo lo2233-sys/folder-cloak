@@ -1,0 +1,23 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+build/
+*.spec
+engine/.venv/
+engine/.pytest_cache/
+engine/__pycache__/
+**/__pycache__/
+*.pyc
+src-tauri/target/
+src-tauri/gen/
+src-tauri/binaries/doc-engine-*
+
+# Local demo outputs
+demo_source/
+masked_dir/
+restored_dir/
+task.json
+
+# OS files
+.DS_Store
+Thumbs.db

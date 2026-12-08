@@ -1,0 +1,480 @@
+"""Safe copy-then-apply desensitization, bottom-up renaming, cloak_map.json, and restore."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from engine.handlers import SUPPORTED_EXTENSIONS, process_document
+from engine.protocol import (
+    ReplacementRule,
+    TaskConfig,
+    TaskOptions,
+    emit_progress,
+    emit_warning,
+)
+from engine.rules import ReplacementEngine, merge_counts
+from engine.scanner import CLOAK_MAP_FILENAME, _is_excluded, _rel_posix
+
+REVERSIBLE_CONTENT_EXTENSIONS = {".docx", ".xlsx", ".pptx"}
+
+
+def _validate_output_dir(source_dir: Path, output_dir: Path) -> None:
+    """Strictly prevent overwriting or nesting inside the original source directory."""
+    if not source_dir.exists() or not source_dir.is_dir():
+        raise FileNotFoundError(f"Source directory does not exist: {source_dir}")
+
+    src_resolved = source_dir.resolve()
+    out_resolved = output_dir.resolve()
+
+    if out_resolved == src_resolved:
+        raise ValueError(
+            "安全拦截：output_dir 不能与 source_dir 相同，严禁直接覆盖原目录。"
+        )
+    if src_resolved in out_resolved.parents:
+        raise ValueError(
+            "安全拦截：output_dir 不能位于 source_dir 内部，避免递归复制或污染原目录。"
+        )
+    if out_resolved in src_resolved.parents:
+        raise ValueError(
+            "安全拦截：output_dir 不能是 source_dir 的父目录。"
+        )
+
+
+def _unique_name(parent: Path, desired_name: str, is_dir: bool) -> str:
+    """Avoid filename/dirname collisions inside the same parent directory."""
+    candidate = desired_name
+    if not (parent / candidate).exists():
+        return candidate
+
+    idx = 2
+    if is_dir:
+        while (parent / f"{desired_name}_{idx}").exists():
+            idx += 1
+        return f"{desired_name}_{idx}"
+
+    stem = Path(desired_name).stem
+    suffix = Path(desired_name).suffix
+    while (parent / f"{stem}_{idx}{suffix}").exists():
+        idx += 1
+    return f"{stem}_{idx}{suffix}"
+
+
+def apply_task(config: TaskConfig) -> dict[str, Any]:
+    """Copy source_dir -> output_dir, sanitize documents, rename bottom-up, write cloak_map.json."""
+    _validate_output_dir(config.source_dir, config.output_dir)
+
+    if config.output_dir.exists():
+        shutil.rmtree(config.output_dir)
+
+    emit_progress("copy", 0, 1, path=str(config.source_dir), message="正在复制原目录到安全输出目录")
+    shutil.copytree(config.source_dir, config.output_dir)
+    emit_progress("copy", 1, 1, path=str(config.output_dir), message="目录复制完成")
+
+    engine = ReplacementEngine(config.rules)
+    opts = config.options
+    out_root = config.output_dir
+
+    # Collect all files first for document content & metadata processing
+    all_files: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(out_root, topdown=True):
+        dirnames.sort()
+        filenames.sort()
+        base = Path(dirpath)
+        for f in filenames:
+            if f == CLOAK_MAP_FILENAME:
+                continue
+            f_path = base / f
+            rel = _rel_posix(f_path, out_root)
+            if not _is_excluded(rel, config.exclude_paths):
+                all_files.append(f_path)
+
+    content_hits_total: dict[str, int] = {}
+    files_modified_count = 0
+    metadata_cleared_count = 0
+    warnings_summary: list[dict[str, Any]] = []
+    file_stats: dict[str, dict[str, Any]] = {}
+
+    total_docs = len(all_files)
+    for idx, f_path in enumerate(all_files, start=1):
+        rel = _rel_posix(f_path, out_root)
+        ext = f_path.suffix.lower()
+        if ext in SUPPORTED_EXTENSIONS and (opts.replace_content or opts.clear_metadata):
+            try:
+                res = process_document(f_path, engine, opts, dry_run=False)
+                if res is not None:
+                    merge_counts(content_hits_total, res.hits)
+                    if res.modified:
+                        files_modified_count += 1
+                    if res.metadata_cleared:
+                        metadata_cleared_count += 1
+                    file_stats[rel] = {
+                        "hits": res.hits,
+                        "total_hits": res.total_hits,
+                        "modified": res.modified,
+                        "metadata_cleared": res.metadata_cleared,
+                    }
+                    for w in res.warnings:
+                        w_with_path = {"path": rel, **w}
+                        warnings_summary.append(w_with_path)
+                        emit_warning(
+                            code=w.get("code", "warning"),
+                            message=w.get("message", ""),
+                            path=rel,
+                            **{
+                                k: v
+                                for k, v in w.items()
+                                if k not in {"code", "message", "path"}
+                            },
+                        )
+            except Exception as exc:
+                warn = {
+                    "code": "document_apply_error",
+                    "message": f"处理文档失败: {exc}",
+                    "path": rel,
+                }
+                warnings_summary.append(warn)
+                emit_warning(
+                    code="document_apply_error",
+                    message=warn["message"],
+                    path=rel,
+                )
+
+        emit_progress("content", idx, total_docs, path=rel, message="处理文档内容与元数据")
+
+    # Bottom-up (topdown=False) renaming of files and subdirectories
+    rename_operations: list[dict[str, str]] = []
+    name_hits_total: dict[str, int] = {}
+    file_counter = 0
+    dir_counter = 0
+
+    # Track original relative path -> current relative path for every entry
+    # so cloak_map.json provides both exact step-by-step ops and final path map.
+    walk_entries = list(os.walk(out_root, topdown=False))
+    total_walk_dirs = len(walk_entries)
+
+    for walk_idx, (dirpath, dirnames, filenames) in enumerate(walk_entries, start=1):
+        dirnames.sort()
+        filenames.sort()
+        parent = Path(dirpath)
+
+        # 1. Rename files in this directory first
+        if opts.rename_files:
+            for fname in filenames:
+                if fname == CLOAK_MAP_FILENAME:
+                    continue
+                old_path = parent / fname
+                old_rel = _rel_posix(old_path, out_root)
+                if _is_excluded(old_rel, config.exclude_paths):
+                    continue
+
+                if opts.anonymous_mode:
+                    file_counter += 1
+                    desired = f"{opts.anonymous_file_prefix}{file_counter:03d}{old_path.suffix}"
+                    hits = {"__anonymous__": 1}
+                else:
+                    desired, hits = engine.replace_text(fname)
+
+                if desired and desired != fname:
+                    safe_name = _unique_name(parent, desired, is_dir=False)
+                    new_path = parent / safe_name
+                    old_path.rename(new_path)
+                    new_rel = _rel_posix(new_path, out_root)
+                    rename_operations.append(
+                        {
+                            "kind": "file",
+                            "from": old_rel,
+                            "to": new_rel,
+                        }
+                    )
+                    merge_counts(name_hits_total, hits)
+
+        # 2. Rename immediate child directories (already processed their children bottom-up)
+        if opts.rename_dirs:
+            for dname in dirnames:
+                old_path = parent / dname
+                old_rel = _rel_posix(old_path, out_root)
+                if _is_excluded(old_rel, config.exclude_paths):
+                    continue
+
+                if opts.anonymous_mode:
+                    dir_counter += 1
+                    desired = f"{opts.anonymous_dir_prefix}{dir_counter:03d}"
+                    hits = {"__anonymous__": 1}
+                else:
+                    desired, hits = engine.replace_text(dname)
+
+                if desired and desired != dname:
+                    safe_name = _unique_name(parent, desired, is_dir=True)
+                    new_path = parent / safe_name
+                    old_path.rename(new_path)
+                    new_rel = _rel_posix(new_path, out_root)
+                    rename_operations.append(
+                        {
+                            "kind": "dir",
+                            "from": old_rel,
+                            "to": new_rel,
+                        }
+                    )
+                    merge_counts(name_hits_total, hits)
+
+        emit_progress(
+            "rename",
+            walk_idx,
+            total_walk_dirs,
+            path=_rel_posix(parent, out_root) if parent != out_root else ".",
+            message="自底向上重命名文件与目录",
+        )
+
+    # Compute final original_rel -> masked_rel lookup table for convenience
+    final_path_mappings = _compute_final_path_mappings(rename_operations)
+
+    map_payload: dict[str, Any] = {
+        "version": 1,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source_dir": str(config.source_dir),
+        "output_dir": str(config.output_dir),
+        "options": {
+            "rename_files": opts.rename_files,
+            "rename_dirs": opts.rename_dirs,
+            "replace_content": opts.replace_content,
+            "clear_metadata": opts.clear_metadata,
+            "case_sensitive": opts.case_sensitive,
+            "anonymous_mode": opts.anonymous_mode,
+        },
+        "rules": config.to_serializable_rules(),
+        "rename_operations": rename_operations,
+        "path_mappings": final_path_mappings,
+        "stats": {
+            "files_processed": total_docs,
+            "files_modified": files_modified_count,
+            "metadata_cleared": metadata_cleared_count,
+            "items_renamed": len(rename_operations),
+            "content_hits_by_rule": content_hits_total,
+            "name_hits_by_rule": name_hits_total,
+            "total_warnings": len(warnings_summary),
+        },
+        "file_stats": file_stats,
+        "warnings": warnings_summary,
+    }
+
+    map_path = out_root / CLOAK_MAP_FILENAME
+    map_path.write_text(
+        json.dumps(map_payload, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+
+    return {
+        "source_dir": str(config.source_dir),
+        "output_dir": str(config.output_dir),
+        "map_path": str(map_path),
+        "stats": map_payload["stats"],
+        "warnings": warnings_summary,
+    }
+
+
+def _compute_final_path_mappings(
+    rename_operations: list[dict[str, str]],
+) -> list[dict[str, str]]:
+    """Simulate rename_operations to build a clean original -> final masked path table."""
+    # Track current_path -> original_path
+    current_to_orig: dict[str, str] = {}
+    for op in rename_operations:
+        src = op["from"]
+        dst = op["to"]
+        kind = op["kind"]
+
+        orig = current_to_orig.pop(src, src)
+        current_to_orig[dst] = orig
+
+        if kind == "dir":
+            prefix = src + "/"
+            updated_entries = []
+            for cur_p, orig_p in list(current_to_orig.items()):
+                if cur_p.startswith(prefix):
+                    new_cur = dst + cur_p[len(src) :]
+                    updated_entries.append((cur_p, new_cur, orig_p))
+            for old_cur, new_cur, orig_p in updated_entries:
+                current_to_orig.pop(old_cur, None)
+                current_to_orig[new_cur] = orig_p
+
+    return [
+        {"original": orig_p, "masked": cur_p}
+        for cur_p, orig_p in sorted(current_to_orig.items(), key=lambda kv: kv[1])
+    ]
+
+
+def restore_task(
+    map_path: Path,
+    target_dir: Path,
+    restore_content: bool = True,
+) -> dict[str, Any]:
+    """Restore renamed folders/files (and optionally reversible Office text) using cloak_map.json."""
+    resolved_map = map_path.expanduser().resolve()
+    if not resolved_map.exists():
+        raise FileNotFoundError(f"Mapping file does not exist: {resolved_map}")
+
+    map_data = json.loads(resolved_map.read_text(encoding="utf-8"))
+    resolved_target = target_dir.expanduser().resolve()
+
+    # Determine whether target_dir already holds the masked files or is a fresh destination.
+    target_has_files = resolved_target.exists() and any(resolved_target.iterdir())
+    if not target_has_files:
+        masked_src = resolved_map.parent
+        recorded_out = map_data.get("output_dir")
+        if recorded_out and Path(recorded_out).exists() and not any(
+            p.name != CLOAK_MAP_FILENAME for p in masked_src.iterdir()
+        ):
+            masked_src = Path(recorded_out)
+
+        if not masked_src.exists():
+            raise FileNotFoundError(
+                f"Masked directory not found to restore from: {masked_src}"
+            )
+        if resolved_target.exists():
+            shutil.rmtree(resolved_target)
+        emit_progress(
+            "copy",
+            0,
+            1,
+            path=str(masked_src),
+            message="正在复制脱敏目录到还原目标目录",
+        )
+        shutil.copytree(masked_src, resolved_target)
+        emit_progress(
+            "copy",
+            1,
+            1,
+            path=str(resolved_target),
+            message="目录复制完成",
+        )
+
+    rename_ops: list[dict[str, str]] = list(map_data.get("rename_operations", []))
+    total_ops = len(rename_ops)
+    restored_paths = 0
+    warnings_summary: list[dict[str, Any]] = []
+
+    # Reverse rename_operations in exact reverse order (top-down for directories, then children)
+    for idx, op in enumerate(reversed(rename_ops), start=1):
+        current_rel = op["to"]
+        original_rel = op["from"]
+        src_path = resolved_target / current_rel
+        dst_path = resolved_target / original_rel
+
+        if not src_path.exists():
+            warn = {
+                "code": "restore_missing_path",
+                "message": f"待还原路径不存在，已跳过: {current_rel}",
+                "path": current_rel,
+            }
+            warnings_summary.append(warn)
+            emit_warning(
+                code="restore_missing_path",
+                message=warn["message"],
+                path=current_rel,
+            )
+            continue
+
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        src_path.rename(dst_path)
+        restored_paths += 1
+        emit_progress(
+            "restore_names",
+            idx,
+            total_ops,
+            path=original_rel,
+            message="还原文件与目录名称",
+        )
+
+    # Optionally reverse-replace text in reversible Office documents (.docx/.xlsx/.pptx)
+    content_restored_files = 0
+    rules_raw = map_data.get("rules", []) or []
+    options_raw = map_data.get("options", {}) or {}
+
+    if restore_content and options_raw.get("replace_content", True) and rules_raw:
+        forward_rules = [
+            ReplacementRule(
+                find=r["find"],
+                replace=r["replace"],
+                case_sensitive=bool(r.get("case_sensitive", False)),
+            )
+            for r in rules_raw
+            if r.get("find")
+        ]
+        reverse_engine = ReplacementEngine(forward_rules).build_reverse_engine()
+        restore_opts = TaskOptions(
+            rename_files=False,
+            rename_dirs=False,
+            replace_content=True,
+            clear_metadata=False,
+        )
+
+        office_files: list[Path] = []
+        for dirpath, _dirnames, filenames in os.walk(resolved_target):
+            for fname in sorted(filenames):
+                f_path = Path(dirpath) / fname
+                ext = f_path.suffix.lower()
+                if ext in REVERSIBLE_CONTENT_EXTENSIONS:
+                    office_files.append(f_path)
+                elif ext == ".pdf":
+                    rel = _rel_posix(f_path, resolved_target)
+                    warn = {
+                        "code": "pdf_restore_irreversible",
+                        "message": "PDF 已执行底层物理擦除，文本内容不可逆还原（仅还原文件名与目录结构）",
+                        "path": rel,
+                    }
+                    warnings_summary.append(warn)
+                    emit_warning(
+                        code="pdf_restore_irreversible",
+                        message=warn["message"],
+                        path=rel,
+                    )
+
+        for idx, f_path in enumerate(office_files, start=1):
+            rel = _rel_posix(f_path, resolved_target)
+            try:
+                res = process_document(
+                    f_path, reverse_engine, restore_opts, dry_run=False
+                )
+                if res is not None and res.modified:
+                    content_restored_files += 1
+            except Exception as exc:
+                warn = {
+                    "code": "restore_content_error",
+                    "message": f"还原文档文本失败: {exc}",
+                    "path": rel,
+                }
+                warnings_summary.append(warn)
+                emit_warning(
+                    code="restore_content_error",
+                    message=warn["message"],
+                    path=rel,
+                )
+            emit_progress(
+                "restore_content",
+                idx,
+                len(office_files),
+                path=rel,
+                message="还原 Office 文档文本",
+            )
+
+    # Remove copied cloak_map.json inside target_dir if it is not the input map_path itself
+    copied_map = resolved_target / CLOAK_MAP_FILENAME
+    if copied_map.exists() and copied_map.resolve() != resolved_map:
+        copied_map.unlink(missing_ok=True)
+
+    return {
+        "map_path": str(resolved_map),
+        "target_dir": str(resolved_target),
+        "stats": {
+            "paths_restored": restored_paths,
+            "total_rename_ops": total_ops,
+            "content_restored_files": content_restored_files,
+            "total_warnings": len(warnings_summary),
+        },
+        "warnings": warnings_summary,
+    }
