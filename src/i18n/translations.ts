@@ -247,7 +247,7 @@ const zhCN: Messages = {
   pdfFallbackDesc: "当 PDF 替换词无法用当前字体渲染时显示的备用字符",
 
   aboutSection: "关于 Folder Cloak",
-  aboutOfflineNote: "版本 v0.4.0 · 100% 本地离线运行 · 无遥测无上传",
+  aboutOfflineNote: "版本 v{version} · 100% 本地离线运行 · 无遥测无上传",
   resetDefaultsBtn: "恢复默认设置",
   resetDoneToast: "已恢复默认设置",
 };
@@ -368,7 +368,7 @@ const en: Messages = {
   pdfFallbackDesc: "Fallback text drawn when replacement characters cannot be rendered.",
 
   aboutSection: "About Folder Cloak",
-  aboutOfflineNote: "Version v0.4.0 · 100% Offline · Zero Telemetry",
+  aboutOfflineNote: "Version v{version} · 100% Offline · Zero Telemetry",
   resetDefaultsBtn: "Reset to Defaults",
   resetDoneToast: "Settings reset to defaults",
 };
@@ -430,7 +430,7 @@ const ja: Messages = {
   scannedPdfThresholdLabel: "スキャンPDF判定しきい値（文字数）",
   pdfFallbackLabel: "PDF 代替マスク文字",
   aboutSection: "Folder Cloak について",
-  aboutOfflineNote: "バージョン v0.4.0 · 完全オフライン動作",
+  aboutOfflineNote: "バージョン v{version} · 完全オフライン動作",
   resetDefaultsBtn: "初期設定に戻す",
   resetDoneToast: "初期設定に戻しました",
 };
@@ -492,7 +492,7 @@ const ko: Messages = {
   scannedPdfThresholdLabel: "스캔 PDF 감지 기준 (글자 수)",
   pdfFallbackLabel: "PDF 대체 마스크 문자",
   aboutSection: "Folder Cloak 정보",
-  aboutOfflineNote: "버전 v0.4.0 · 100% 오프라인 로컬 실행",
+  aboutOfflineNote: "버전 v{version} · 100% 오프라인 로컬 실행",
   resetDefaultsBtn: "기본값으로 초기화",
   resetDoneToast: "기본 설정으로 초기화되었습니다",
 };
@@ -554,7 +554,7 @@ const es: Messages = {
   scannedPdfThresholdLabel: "Umbral de PDF escaneado (caracteres)",
   pdfFallbackLabel: "Texto de máscara PDF alternativo",
   aboutSection: "Acerca de Folder Cloak",
-  aboutOfflineNote: "Versión v0.4.0 · 100% Offline",
+  aboutOfflineNote: "Versión v{version} · 100% Offline",
   resetDefaultsBtn: "Restablecer valores",
   resetDoneToast: "Ajustes restablecidos",
 };
@@ -616,7 +616,7 @@ const fr: Messages = {
   scannedPdfThresholdLabel: "Seuil PDF scanné (caractères)",
   pdfFallbackLabel: "Texte de masque PDF de secours",
   aboutSection: "À propos de Folder Cloak",
-  aboutOfflineNote: "Version v0.4.0 · 100% hors ligne",
+  aboutOfflineNote: "Version v{version} · 100% hors ligne",
   resetDefaultsBtn: "Réinitialiser",
   resetDoneToast: "Paramètres réinitialisés",
 };

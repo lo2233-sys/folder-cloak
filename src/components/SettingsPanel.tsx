@@ -14,8 +14,10 @@ import {
   useSettings,
   type ThemeMode,
 } from "../contexts/SettingsContext";
+import pkg from "../../package.json";
 import {
   LOCALE_OPTIONS,
+  formatMsg,
   type LanguagePreference,
 } from "../i18n/translations";
 
@@ -282,7 +284,9 @@ export function SettingsPanel() {
             <div className="font-semibold text-slate-800 dark:text-slate-200">
               {t.aboutSection}
             </div>
-            <div className="mt-0.5 text-[11px]">{t.aboutOfflineNote}</div>
+            <div className="mt-0.5 text-[11px]">
+              {formatMsg(t.aboutOfflineNote, { version: pkg.version })}
+            </div>
           </div>
         </div>
 
