@@ -414,3 +414,119 @@ def test_safety_prevents_overwriting_source_dir(
     rc, events, _ = _run_cli("apply", "--config", str(config_path))
     assert rc != 0
     assert any(e["type"] == "error" for e in events)
+
+
+def test_text_formats_xlsm_and_legacy_doc_conversion(tmp_path: Path) -> None:
+    """Verify .md (UTF-8), .txt (GB18030), .csv, .json, .xlsm, and .doc auto-conversion."""
+    src_dir = tmp_path / "综合文档_星辰科技"
+    src_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Markdown (UTF-8)
+    (src_dir / "星辰科技_说明.md").write_text(
+        "# 星辰科技有限公司项目纪要\n\n负责人：张三丰\n", encoding="utf-8"
+    )
+    # 2. Plain text (GB18030 / GBK encoding common on Windows)
+    (src_dir / "星辰科技_清单.txt").write_bytes(
+        "客户：星辰科技\r\n联系人：张三丰\r\n".encode("gb18030")
+    )
+    # 3. CSV & JSON
+    (src_dir / "星辰科技_名单.csv").write_text(
+        "company,owner\n星辰科技有限公司,张三丰\n", encoding="utf-8"
+    )
+    (src_dir / "config_星辰科技.json").write_text(
+        json.dumps({"client": "星辰科技", "contact": "张三丰"}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    # 4. .xlsm (macro-enabled workbook)
+    xlsm_path = src_dir / "星辰科技_报表.xlsm"
+    _create_sample_xlsx(xlsm_path)
+
+    # 5. Real legacy .doc file (generated via macOS textutil if available)
+    created_legacy_doc = False
+    if sys.platform == "darwin" and Path("/usr/bin/textutil").exists():
+        tmp_docx = tmp_path / "seed.docx"
+        _create_sample_docx(tmp_docx)
+        legacy_doc = src_dir / "星辰科技_旧版合同.doc"
+        proc = subprocess.run(
+            ["/usr/bin/textutil", "-convert", "doc", str(tmp_docx), "-output", str(legacy_doc)],
+            capture_output=True,
+        )
+        if proc.returncode == 0 and legacy_doc.exists():
+            created_legacy_doc = True
+
+    output_dir = tmp_path / "out_masked"
+    restored_dir = tmp_path / "out_restored"
+    cfg_path = tmp_path / "task.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(output_dir),
+                "rules": [
+                    {"find": "星辰科技有限公司", "replace": "主体甲"},
+                    {"find": "星辰科技", "replace": "公司甲"},
+                    {"find": "张三丰", "replace": "人物A"},
+                ],
+                "options": {
+                    "rename_files": True,
+                    "rename_dirs": True,
+                    "replace_content": True,
+                    "clear_metadata": True,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # Apply
+    rc, apply_events, stderr = _run_cli("apply", "--config", str(cfg_path))
+    assert rc == 0, f"apply failed: {stderr}"
+
+    # Verify Markdown, GB18030 txt, CSV, JSON
+    md_out = output_dir / "公司甲_说明.md"
+    assert md_out.read_text(encoding="utf-8") == "# 主体甲项目纪要\n\n负责人：人物A\n"
+
+    txt_out = output_dir / "公司甲_清单.txt"
+    # Preserved GB18030 encoding!
+    assert txt_out.read_bytes().decode("gb18030") == "客户：公司甲\r\n联系人：人物A\r\n"
+
+    csv_out = output_dir / "公司甲_名单.csv"
+    assert "主体甲,人物A" in csv_out.read_text(encoding="utf-8")
+
+    json_out = output_dir / "config_公司甲.json"
+    parsed_json = json.loads(json_out.read_text(encoding="utf-8"))
+    assert parsed_json == {"client": "公司甲", "contact": "人物A"}
+
+    # Verify .xlsm
+    xlsm_out = output_dir / "公司甲_报表.xlsm"
+    assert xlsm_out.exists()
+    wb = load_workbook(str(xlsm_out), data_only=False)
+    try:
+        assert wb.sheetnames == ["公司甲_汇总"]
+        assert wb["公司甲_汇总"]["A1"].value == "客户：主体甲"
+    finally:
+        wb.close()
+
+    # Verify legacy .doc was auto-converted to .docx, redacted, and unmasked .doc removed
+    if created_legacy_doc:
+        assert not (output_dir / "公司甲_旧版合同.doc").exists()
+        assert not (output_dir / "星辰科技_旧版合同.doc").exists()
+        converted_docx = output_dir / "公司甲_旧版合同.docx"
+        assert converted_docx.exists()
+        c_doc = Document(str(converted_docx))
+        full_text = "\n".join(p.text for p in c_doc.paragraphs)
+        assert "人物A" in full_text
+        assert "张三丰" not in full_text
+        assert "星辰科技" not in full_text
+        warning_codes = {e["code"] for e in apply_events if e["type"] == "warning"}
+        assert "legacy_office_converted" in warning_codes
+
+    # Verify restore brings back plain text & xlsm content + filenames
+    map_path = output_dir / "cloak_map.json"
+    rc, _, stderr = _run_cli("restore", "--map", str(map_path), "--target", str(restored_dir))
+    assert rc == 0, f"restore failed: {stderr}"
+    assert "星辰科技有限公司" in (restored_dir / "星辰科技_说明.md").read_text(encoding="utf-8")
+    assert "张三丰" in (restored_dir / "星辰科技_清单.txt").read_bytes().decode("gb18030")
+

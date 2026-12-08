@@ -97,7 +97,7 @@ export function DropZone({
           拖拽文件夹到此处，或点击选择目录
         </p>
         <p className="mt-1 text-xs text-slate-500">
-          自动递归处理子目录及 .docx / .xlsx / .pptx / .pdf 文档
+          支持 .docx / .xlsx / .xlsm / .pptx / .pdf / .md / .txt 等文本；.doc / .xls / .ppt 自动转新版后处理
         </p>
       </div>
 

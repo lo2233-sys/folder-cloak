@@ -37,7 +37,8 @@ def process_xlsx(
     options: TaskOptions,
     dry_run: bool = False,
 ) -> HandlerResult:
-    wb = load_workbook(filename=str(file_path), data_only=False)
+    keep_vba = file_path.suffix.lower() == ".xlsm"
+    wb = load_workbook(filename=str(file_path), data_only=False, keep_vba=keep_vba)
     result = HandlerResult()
 
     try:

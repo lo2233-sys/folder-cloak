@@ -9,7 +9,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from engine.handlers import SUPPORTED_EXTENSIONS, process_document
+from engine.handlers import (
+    REVERSIBLE_CONTENT_EXTENSIONS,
+    SUPPORTED_EXTENSIONS,
+    process_document,
+)
 from engine.protocol import (
     ReplacementRule,
     TaskConfig,
@@ -19,8 +23,6 @@ from engine.protocol import (
 )
 from engine.rules import ReplacementEngine, merge_counts
 from engine.scanner import CLOAK_MAP_FILENAME, _is_excluded, _rel_posix
-
-REVERSIBLE_CONTENT_EXTENSIONS = {".docx", ".xlsx", ".pptx"}
 
 
 def _validate_output_dir(source_dir: Path, output_dir: Path) -> None:
