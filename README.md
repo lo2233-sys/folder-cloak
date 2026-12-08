@@ -1,123 +1,79 @@
-# Folder Cloak
+<div align="center">
+  <img src="docs/app-icon.png" alt="Folder Cloak Logo" width="112" height="112" />
+  <h1>Folder Cloak</h1>
+  <p><strong>把文件夹和文档里的敏感词一键“打码”，100% 离线、安全不改原文件、还能一键还原</strong></p>
 
-**100% 离线运行的跨平台文档与文件夹批量脱敏工具（macOS / Windows）**
-
-基于 **Tauri v2 + React/TypeScript + Python CLI Sidecar** 架构，专为合同审查、招投标、尽职调查、AI 辅助分析前的本地隐私脱敏场景设计。所有文件解析与替换全程在本地完成，不上传任何数据，不覆盖原始目录，并支持基于映射表的一键还原。
+  <p>
+    <strong>简体中文</strong> ·
+    <a href="./README.en.md">English</a> ·
+    <a href="./README.ja.md">日本語</a> ·
+    <a href="./README.ko.md">한국어</a> ·
+    <a href="./README.es.md">Español</a> ·
+    <a href="./README.fr.md">Français</a>
+  </p>
+</div>
 
 ---
 
-## 核心特性
+## 这个工具是干什么用的？
 
-- **原目录零修改保证**：`apply` 严格复制到新目录（默认同级 `原目录_masked`）后再执行脱敏，代码层拦截向原目录或其子目录写入；自动生成 `cloak_map.json` 记录完整新旧路径与替换规则。
-- **嵌套中文目录与文件名脱敏**：支持多组「查找词 → 替换词」替换（长词优先、单趟无级联）以及「匿名编号模式（`File_001` / `Dir_001`）」，严格按自底向上（`topdown=False`）重命名避免路径失效。
-- **主流办公与纯文本文档深度处理**：
-  - **Word (`.docx`)**：跨 Run 断字原地替换，保留加粗/斜体/字号等排版样式，覆盖正文、嵌套表格、各节页眉页脚与文本框。
-  - **Excel (`.xlsx` / `.xlsm`)**：替换纯字符串单元格与工作表名（自动规避非法字符与 31 字符上限），`.xlsm` 保留原有 VBA 宏；自动保护 `=` 开头的公式单元格并在扫描报告中给出告警。
-  - **PowerPoint (`.pptx`)**：跨 Run 替换文本框、表格、递归组合形状（`GroupShape`）与演讲者备注（`notes_slide`）。
-  - **PDF (`.pdf`)**：通过 PyMuPDF `add_redact_annot` + `apply_redactions` + `garbage=4, clean=True` 执行底层字符物理擦除（防复制/防全文检索残留），支持长短词重叠遮罩去重，并自动标记低文本页为「疑似扫描件需人工复核」。
-  - **纯文本类 (`.md` / `.txt` / `.csv` / `.tsv` / `.json` / `.yaml` / `.xml` / `.html` / `.log` 等)**：自动识别并保留 UTF-8 / UTF-8 BOM / GB18030(GBK) / UTF-16 编码，100% 支持还原。
-  - **旧版 97–2003 Office & WPS 格式 (`.doc` / `.xls` / `.ppt` / `.wps` / `.et` / `.dps`) 自动转新版**：在安全复制出的输出目录中，自动调用本机 LibreOffice、macOS 内置 `textutil`（`.doc`）或 Windows Microsoft Office / **WPS Office COM（`KWPS`/`KET`/`KWPP`）** 将旧格式转为 `.docx` / `.xlsx` / `.pptx` 后直接脱敏，并清理未脱敏的旧副本（原目录零改动）。
-- **文档元数据清理**：同步清空 Office（author / last_modified_by / comments 等）与 PDF（Info 字典 + XMP）中的作者与软件痕迹。
-- **Dry-Run 预览与误报排除**：先扫描命中项、公式告警与扫描件提示，支持在表格中取消勾选误报项后再正式执行。
-- **一键还原**：导入 `cloak_map.json` 按操作逆序 100% 还原目录结构与文件名，并支持同步还原可逆的 Word / Excel / PPT 文本内容。
+平时想把合同、财务报表、项目资料发给 **AI 分析**、发给**外部合作方**，或者做**案例分享**，但文件里到处都是公司名、客户姓名、项目代号、手机号，甚至连**文件夹名和文件名**里都带着敏感信息——一个个打开改太费劲，还容易漏掉页眉、表格、备注或 PDF 底层文字。
 
-## 工程架构
+**Folder Cloak** 就是帮你干这件苦差事的：把整个文件夹拖进去，填好“想藏起来的词 → 替换成的代号”，点一下按钮，几秒钟就能把**所有子文件夹名、文件名、文档正文和作者信息**全部自动脱敏。
 
-采用 **任务式 CLI Sidecar + JSON 文件传参 + JSON Lines 实时流**（而非 Python 常驻 HTTP 服务），任务结束进程自然退出，彻底避免 PyInstaller 僵尸进程与端口占用问题：
+## 为什么可以放心用？
 
-```text
-folder-cloak/
-├── src/                         # 前端界面 (React 19 + TypeScript + Tailwind v4)
-│   ├── components/
-│   │   ├── DropZone.tsx         # 原生文件夹拖拽与目录选择器
-│   │   ├── RuleEditor.tsx       # 敏感词替换表、CSV/JSON 导入与 6 项独立开关
-│   │   ├── PreviewTable.tsx     # Dry-Run 预览表与误报取消勾选
-│   │   ├── ProgressBar.tsx      # JSON Lines 实时进度条与告警流
-│   │   └── RestorePanel.tsx     # 导入 cloak_map.json 一键还原
-│   └── lib/sidecar.ts           # Tauri invoke / listen / dialog 封装
-├── src-tauri/                   # Tauri v2 桌面壳子 (Rust)
-│   ├── src/lib.rs               # 调度 Sidecar、临时 task.json 传参、转发 stdout 流事件
-│   ├── capabilities/default.json # shell:allow-spawn 与 dialog 权限声明
-│   ├── binaries/                # PyInstaller 单文件 Sidecar 存放目录
-│   └── tauri.conf.json          # externalBin 与窗口配置
-├── engine/                      # 独立 Python 3.11+ 处理内核
-│   ├── cli.py                   # scan / apply / restore 子命令入口
-│   ├── sidecar_entry.py         # PyInstaller 打包入口
-│   ├── scanner.py               # 递归扫描与 Dry-Run 统计
-│   ├── renamer.py               # 安全复制、自底向上重命名、映射表与还原
-│   ├── metadata.py              # 四类文档元数据清理
-│   ├── handlers/                # docx / xlsx / pptx / pdf 格式处理器
-│   └── tests/test_end_to_end.py # 自动生成夹具的端到端 pytest 验证
-├── scripts/build_sidecar.py     # Win + Mac 通用 PyInstaller 打包与清缓存脚本
-└── .github/workflows/build.yml  # GitHub Actions 双端自动构建与 Release 流水线
-```
+- **完全离线，绝不联网**：所有处理都在你自己的电脑里完成，没有任何文件会被上传到云端。
+- **绝不覆盖原文件**：每次都会先把你的文件夹完整复制一份（默认叫 `原文件夹_masked`），只改副本，原件毫发无损。
+- **支持先看再改（预览防误杀）**：先扫描一遍，告诉你哪些地方命中了敏感词、哪些 Excel 有公式、哪些 PDF 可能是扫描件；觉得某条不用改，取消勾选就行。
+- **随时一键还原**：脱敏时会自动生成一份对照表 `cloak_map.json`。以后想恢复原名（比如把 AI 改完的文档拿回来还原），导入这张表点一下“一键还原”就能恢复原样。
 
-## 快速开始（本地开发）
+## 支持哪些文件？
 
-### 环境要求
+- **文件夹名与所有文件名**：不管什么后缀的文件（图片、压缩包、代码、文档），名字全都能改，还支持“匿名编号模式”（直接改成 `File_001`、`Dir_001`）。
+- **Word (`.docx`)**：改正文、表格、页眉、页脚、文本框，**不破坏原来的加粗、字体和排版**。
+- **Excel (`.xlsx` / `.xlsm`)**：改单元格文字和工作表名，**自动保护公式不被改坏**，`.xlsm` 还能保留宏。
+- **PPT (`.pptx`)**：改文本框、表格、组合框，连**演讲者备注**也不会漏。
+- **PDF (`.pdf`)**：不是简单画个黑框盖住，而是把底层文字**彻底抹掉**（别人复制或搜索都搜不到原词）；如果遇到纯图片扫描件，会自动提醒你人工核对。
+- **纯文本类**：`.txt`、`.md`、`.csv`、`.json`、`.yaml`、`.xml`、`.html`、`.log` 等，自动保留中文编码不乱码。
+- **老版本 Office 与 WPS（`.doc` / `.xls` / `.ppt` / `.wps` / `.et` / `.dps`）**：不需要你手动一个个另存为，软件会自动在副本里转换成新版格式再脱敏（Windows 支持本机 Office / WPS / LibreOffice；macOS 的 `.doc` 开箱即用，其他旧格式装个免费的 LibreOffice 即可）。
 
-- Python 3.11+
-- Node.js 20+
-- Rust 稳定版（[rustup](https://rustup.rs)）
+## 3 步快速上手
 
-### 1. 初始化 Python 引擎并运行测试
+1. **下载安装包**：点击右侧 **[Releases](../../releases)**，Mac 选 `.dmg`，Windows 选 `.exe` 或 `.msi`，下载安装即可（免配环境）。
+2. **拖入文件夹 & 填词表**：打开软件，把要处理的文件夹拖进去，填好替换词（比如 `星辰科技有限公司 → 主体甲`、`张三 → 人物A`），也可以直接导入 CSV/JSON 词表。
+3. **预览并脱敏**：先点 **「Dry-Run 扫描预览」** 检查结果，确认无误后点 **「开始复制并脱敏」**；完成后直接点击「打开输出目录」查看脱敏结果。
 
+需要还原时，切换到顶部 **「映射还原」** 标签页，选入 `cloak_map.json` 点一下「开始一键还原」即可。
+
+---
+
+<details>
+<summary><strong>开发者与自行编译说明（普通用户可忽略）</strong></summary>
+
+### 技术栈
+Tauri v2 (Rust) + React 19 / TypeScript / Tailwind v4 + Python 3.11+ CLI Sidecar（JSON Lines 实时流通信，任务结束即退出，无常驻端口占用）。
+
+### 本地开发
 ```bash
+# 1. 初始化 Python 引擎并跑测试
 python3.12 -m venv engine/.venv
 engine/.venv/bin/pip install -r engine/requirements.txt
 engine/.venv/bin/pytest -v engine/tests/test_end_to_end.py
-```
 
-### 2. 启动 Tauri v2 桌面端调试
-
-本地开发模式下，Rust 壳子会自动直连 `engine/.venv/bin/python -m engine.cli`，修改 Python 代码无需重新打包 PyInstaller：
-
-```bash
+# 2. 启动桌面端热重载调试（直连 Python 源码，无需重编 PyInstaller）
 npm install
 npm run tauri dev
 ```
 
-*(首次在 macOS/Windows 运行 `tauri dev` 前，确保 `src-tauri/binaries/` 下存在与当前平台三元组匹配的占位或已编译 Sidecar 文件，或直接运行 `npm run build:sidecar` 生成。)*
-
-## 纯命令行（CLI）用法
-
-Python 引擎也可脱离桌面界面独立运行，所有进度与结果按 JSON Lines（每行一个 JSON 对象）输出到 stdout：
-
+### 打包本机安装包
 ```bash
-cp task.example.json task.json
-
-# 1. Dry-Run 扫描预览
-engine/.venv/bin/python -m engine.cli scan --config task.json
-
-# 2. 安全复制并脱敏（生成输出目录与 cloak_map.json）
-engine/.venv/bin/python -m engine.cli apply --config task.json
-
-# 3. 按映射表还原
-engine/.venv/bin/python -m engine.cli restore --map masked_dir/cloak_map.json --target restored_dir
-```
-
-## 打包与双端发布
-
-### 本地打包（当前操作系统）
-
-```bash
-# 安装 PyInstaller（仅首次）
 engine/.venv/bin/pip install pyinstaller
-
-# 一键编译 Sidecar、清理旧缓存并打包桌面安装包
 npm run build:app
 ```
 
-- macOS 产物位于 `src-tauri/target/release/bundle/dmg/` 与 `macos/`
-- Windows 产物位于 `src-tauri/target/release/bundle/msi/` 与 `nsis/`
+</details>
 
-### GitHub Actions 自动构建（macOS + Windows）
-
-仓库已内置 `.github/workflows/build.yml`：
-
-- **手动触发**：进入 GitHub 仓库的 **Actions → Build & Release Folder Cloak → Run workflow**，即可同时构建并下载 macOS (Apple Silicon) `.dmg` 与 Windows (x64) `.msi`/`.exe`。
-- **发版触发**：推送 `v*` 标签（如 `git tag v0.1.0 && git push origin v0.1.0`），构建完成后会自动将双端安装包上传到对应 GitHub Release。
-
-## 许可证
+## 开源协议
 
 [MIT License](./LICENSE)
