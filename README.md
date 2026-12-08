@@ -36,6 +36,7 @@
 - **PPT (`.pptx`)**：改文本框、表格、组合框，连**演讲者备注**也不会漏。
 - **PDF (`.pdf`)**：不是简单画个黑框盖住，而是把底层文字**彻底抹掉**（别人复制或搜索都搜不到原词）；如果遇到纯图片扫描件，会自动提醒你人工核对。
 - **纯文本类**：`.txt`、`.md`、`.csv`、`.json`、`.yaml`、`.xml`、`.html`、`.log` 等，自动保留中文编码不乱码。
+- **图片（`.png` / `.jpg` / `.jpeg` / `.webp` / `.bmp` / `.tiff`）**：内置系统原生离线 OCR（macOS Apple Vision / Windows OCR），先扫描预览命中词，再复制到新目录自动涂黑并替换文字，同时清理 EXIF 拍摄信息，原图毫发无损。
 - **老版本 Office 与 WPS（`.doc` / `.xls` / `.ppt` / `.wps` / `.et` / `.dps`）**：不需要你手动一个个另存为，软件会自动在副本里转换成新版格式再脱敏（Windows 支持本机 Office / WPS / LibreOffice；macOS 的 `.doc` 开箱即用，其他旧格式装个免费的 LibreOffice 即可）。
 
 ## 3 步快速上手

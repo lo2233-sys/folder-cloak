@@ -22,6 +22,7 @@ class HandlerResult:
         return sum(self.hits.values())
 
 
+from engine.handlers.image_handler import IMAGE_EXTENSIONS  # noqa: E402
 from engine.handlers.legacy_converter import (  # noqa: E402
     LEGACY_OFFICE_MAP,
     convert_legacy_office_file,
@@ -39,6 +40,7 @@ SUPPORTED_EXTENSIONS: frozenset[str] = (
     | {".pdf"}
     | TEXT_EXTENSIONS
     | LEGACY_OFFICE_EXTENSIONS
+    | IMAGE_EXTENSIONS
 )
 REVERSIBLE_CONTENT_EXTENSIONS: frozenset[str] = (
     MODERN_OFFICE_EXTENSIONS | TEXT_EXTENSIONS
@@ -78,6 +80,11 @@ def process_document(
         from engine.handlers.text_handler import process_text_file
 
         return process_text_file(file_path, engine, options, dry_run=dry_run)
+
+    if ext in IMAGE_EXTENSIONS:
+        from engine.handlers.image_handler import process_image
+
+        return process_image(file_path, engine, options, dry_run=dry_run)
 
     if ext in LEGACY_OFFICE_EXTENSIONS:
         target_ext = LEGACY_OFFICE_MAP[ext]

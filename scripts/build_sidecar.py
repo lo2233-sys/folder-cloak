@@ -123,6 +123,8 @@ def main() -> int:
         "--hidden-import",
         "engine.handlers.legacy_converter",
         "--hidden-import",
+        "engine.handlers.image_handler",
+        "--hidden-import",
         "lxml._elementpath",
         "--collect-data",
         "docx",
