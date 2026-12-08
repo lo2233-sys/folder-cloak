@@ -14,6 +14,8 @@ export interface TaskOptions {
   anonymous_mode: boolean;
   anonymous_file_prefix?: string;
   anonymous_dir_prefix?: string;
+  scanned_pdf_min_chars?: number;
+  pdf_redact_fallback?: string;
 }
 
 export interface TaskConfigPayload {

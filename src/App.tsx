@@ -3,16 +3,22 @@ import {
   AlertCircle,
   CheckCircle2,
   ExternalLink,
+  Moon,
   Play,
   RotateCcw,
   ScanSearch,
+  Settings,
   Shield,
+  Sun,
 } from "lucide-react";
 import { DropZone } from "./components/DropZone";
 import { PreviewTable } from "./components/PreviewTable";
 import { ProgressBar } from "./components/ProgressBar";
 import { RestorePanel } from "./components/RestorePanel";
 import { RuleEditor } from "./components/RuleEditor";
+import { SettingsPanel } from "./components/SettingsPanel";
+import { useSettings } from "./contexts/SettingsContext";
+import { formatMsg } from "./i18n/translations";
 import {
   isTauriRuntime,
   openInFileManager,
@@ -30,6 +36,8 @@ import type {
   TaskOptions,
 } from "./types/engine";
 
+const RULES_STORAGE_KEY = "folder-cloak-rules-v1";
+
 const INITIAL_RULES: ReplacementRule[] = [
   { id: "r1", find: "星辰科技有限公司", replace: "主体甲" },
   { id: "r2", find: "星辰科技", replace: "公司甲" },
@@ -45,11 +53,30 @@ const INITIAL_OPTIONS: TaskOptions = {
   anonymous_mode: false,
 };
 
+function loadSavedRules(remember: boolean): ReplacementRule[] {
+  if (!remember) return INITIAL_RULES;
+  try {
+    const raw = localStorage.getItem(RULES_STORAGE_KEY);
+    if (!raw) return INITIAL_RULES;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+  } catch {
+    // Fallback to default rules
+  }
+  return INITIAL_RULES;
+}
+
 export default function App() {
-  const [activeTab, setActiveTab] = useState<"mask" | "restore">("mask");
+  const { settings, t, isDark, updateSettings } = useSettings();
+
+  const [activeTab, setActiveTab] = useState<"mask" | "restore" | "settings">(
+    "mask",
+  );
   const [sourceDir, setSourceDir] = useState("");
   const [outputDir, setOutputDir] = useState("");
-  const [rules, setRules] = useState<ReplacementRule[]>(INITIAL_RULES);
+  const [rules, setRules] = useState<ReplacementRule[]>(() =>
+    loadSavedRules(settings.rememberRules),
+  );
   const [options, setOptions] = useState<TaskOptions>(INITIAL_OPTIONS);
 
   const [running, setRunning] = useState(false);
@@ -60,6 +87,19 @@ export default function App() {
   const [scanResult, setScanResult] = useState<ScanResult | null>(null);
   const [excludedPaths, setExcludedPaths] = useState<Set<string>>(new Set());
   const [applyResult, setApplyResult] = useState<ApplyResult | null>(null);
+
+  // Persist custom rules when rememberRules is enabled
+  useEffect(() => {
+    try {
+      if (settings.rememberRules) {
+        localStorage.setItem(RULES_STORAGE_KEY, JSON.stringify(rules));
+      } else {
+        localStorage.removeItem(RULES_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+  }, [rules, settings.rememberRules]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -80,19 +120,32 @@ export default function App() {
     };
   }, []);
 
-  const buildPayload = (): TaskConfigPayload => ({
-    source_dir: sourceDir.trim(),
-    output_dir: outputDir.trim() || undefined,
-    rules: rules
-      .filter((r) => r.find.trim().length > 0)
-      .map((r) => ({
-        find: r.find,
-        replace: r.replace,
-        case_sensitive: r.case_sensitive,
-      })),
-    options,
-    exclude_paths: Array.from(excludedPaths),
-  });
+  const buildPayload = (): TaskConfigPayload => {
+    const cleanSource = sourceDir.trim().replace(/[\\/]+$/, "");
+    const suffix = settings.defaultOutputSuffix.trim() || "_masked";
+    const resolvedOutput =
+      outputDir.trim() || (cleanSource ? `${cleanSource}${suffix}` : undefined);
+
+    return {
+      source_dir: cleanSource,
+      output_dir: resolvedOutput,
+      rules: rules
+        .filter((r) => r.find.trim().length > 0)
+        .map((r) => ({
+          find: r.find,
+          replace: r.replace,
+          case_sensitive: r.case_sensitive,
+        })),
+      options: {
+        ...options,
+        anonymous_file_prefix: settings.anonymousFilePrefix || "File_",
+        anonymous_dir_prefix: settings.anonymousDirPrefix || "Dir_",
+        scanned_pdf_min_chars: settings.scannedPdfMinChars,
+        pdf_redact_fallback: settings.pdfRedactFallback || "***",
+      },
+      exclude_paths: Array.from(excludedPaths),
+    };
+  };
 
   const resetRunState = () => {
     setErrorMessage(null);
@@ -102,7 +155,7 @@ export default function App() {
 
   const handleScan = async () => {
     if (!sourceDir.trim()) {
-      setErrorMessage("请先选择或拖拽需要脱敏的源文件夹");
+      setErrorMessage(t.errPickSourceFirst);
       return;
     }
     resetRunState();
@@ -124,7 +177,7 @@ export default function App() {
 
   const handleApply = async () => {
     if (!sourceDir.trim()) {
-      setErrorMessage("请先选择或拖拽需要脱敏的源文件夹");
+      setErrorMessage(t.errPickSourceFirst);
       return;
     }
     resetRunState();
@@ -133,6 +186,9 @@ export default function App() {
     try {
       const res = await runEngineApply(buildPayload());
       setApplyResult(res);
+      if (settings.autoOpenOutput) {
+        openInFileManager(res.output_dir).catch(() => {});
+      }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
@@ -149,73 +205,106 @@ export default function App() {
     });
   };
 
+  const toggleQuickTheme = () => {
+    updateSettings({ theme: isDark ? "light" : "dark" });
+  };
+
   return (
-    <div className="min-h-screen bg-slate-50 pb-12">
-      <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/90 backdrop-blur">
-        <div className="mx-auto flex max-w-5xl items-center justify-between px-6 py-3.5">
+    <div className="min-h-screen bg-slate-50 pb-12 text-slate-900 transition-colors dark:bg-slate-950 dark:text-slate-100">
+      <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-900/90">
+        <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-6 py-3.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
               <Shield className="h-5 w-5" />
             </div>
             <div>
-              <h1 className="text-sm font-bold tracking-tight text-slate-900">
+              <h1 className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100">
                 Folder Cloak
               </h1>
-              <p className="text-[11px] text-slate-500">
-                离线文档与文件夹批量脱敏工具 · 100% 本地运行
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {t.appSubtitle}
               </p>
             </div>
           </div>
 
-          <nav className="flex rounded-xl bg-slate-100 p-1 text-xs font-medium">
+          <div className="flex items-center gap-2">
+            <nav className="flex rounded-xl bg-slate-100 p-1 text-xs font-medium dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => setActiveTab("mask")}
+                className={`rounded-lg px-3 py-1.5 transition ${
+                  activeTab === "mask"
+                    ? "bg-white text-indigo-700 shadow-2xs dark:bg-slate-900 dark:text-indigo-300"
+                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                }`}
+              >
+                {t.tabMask}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("restore")}
+                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 transition ${
+                  activeTab === "restore"
+                    ? "bg-white text-indigo-700 shadow-2xs dark:bg-slate-900 dark:text-indigo-300"
+                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                }`}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                {t.tabRestore}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("settings")}
+                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 transition ${
+                  activeTab === "settings"
+                    ? "bg-white text-indigo-700 shadow-2xs dark:bg-slate-900 dark:text-indigo-300"
+                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
+                }`}
+              >
+                <Settings className="h-3.5 w-3.5" />
+                {t.tabSettings}
+              </button>
+            </nav>
+
             <button
               type="button"
-              onClick={() => setActiveTab("mask")}
-              className={`rounded-lg px-3.5 py-1.5 transition ${
-                activeTab === "mask"
-                  ? "bg-white text-indigo-700 shadow-2xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
+              onClick={toggleQuickTheme}
+              title={isDark ? t.themeLight : t.themeDark}
+              className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
             >
-              脱敏处理
+              {isDark ? (
+                <Sun className="h-4 w-4 text-amber-400" />
+              ) : (
+                <Moon className="h-4 w-4 text-indigo-600" />
+              )}
             </button>
-            <button
-              type="button"
-              onClick={() => setActiveTab("restore")}
-              className={`inline-flex items-center gap-1 rounded-lg px-3.5 py-1.5 transition ${
-                activeTab === "restore"
-                  ? "bg-white text-indigo-700 shadow-2xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              映射还原
-            </button>
-          </nav>
+          </div>
         </div>
       </header>
 
       <main className="mx-auto mt-6 max-w-5xl space-y-5 px-6">
         {!isTauriRuntime() && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800">
-            当前正在浏览器中预览界面；运行 <code className="rounded bg-amber-100 px-1 py-0.5">npm run tauri dev</code> 后即可使用原生文件夹拖拽、系统文件选择器与本地 Python Sidecar 引擎。
+          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300">
+            {t.browserPreviewBanner}
           </div>
         )}
 
         {errorMessage && (
-          <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+          <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300">
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
             <span className="break-all">{errorMessage}</span>
           </div>
         )}
 
-        <ProgressBar
-          running={running}
-          progress={progress}
-          warnings={liveWarnings}
-        />
+        {activeTab !== "settings" && (
+          <ProgressBar
+            running={running}
+            progress={progress}
+            warnings={liveWarnings}
+          />
+        )}
 
-        {activeTab === "mask" ? (
+        {activeTab === "mask" && (
           <>
             <DropZone
               sourceDir={sourceDir}
@@ -239,19 +328,19 @@ export default function App() {
               onError={setErrorMessage}
             />
 
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs">
-              <p className="text-xs text-slate-500">
-                建议先执行「Dry-Run 扫描预览」核对命中项与公式/扫描件告警，再正式执行脱敏。
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {t.actionBarHint}
               </p>
               <div className="flex items-center gap-2.5">
                 <button
                   type="button"
                   disabled={running || !sourceDir.trim()}
                   onClick={handleScan}
-                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-950"
                 >
                   <ScanSearch className="h-4 w-4" />
-                  Dry-Run 扫描预览
+                  {t.btnDryRun}
                 </button>
                 <button
                   type="button"
@@ -260,7 +349,7 @@ export default function App() {
                   className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-600 px-5 py-2 text-xs font-semibold text-white shadow-xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
                 >
                   <Play className="h-3.5 w-3.5 fill-current" />
-                  开始复制并脱敏
+                  {t.btnApply}
                 </button>
               </div>
             </div>
@@ -275,38 +364,43 @@ export default function App() {
             )}
 
             {applyResult && (
-              <section className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-5 text-xs text-emerald-900">
+              <section className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-5 text-xs text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200">
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-start gap-2.5">
-                    <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600" />
+                    <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
                     <div>
-                      <p className="text-sm font-semibold text-emerald-950">
-                        脱敏完成，已安全输出至新目录
+                      <p className="text-sm font-semibold text-emerald-950 dark:text-emerald-100">
+                        {t.applyDoneTitle}
                       </p>
-                      <p className="mt-1 text-emerald-800">
-                        处理文档 {applyResult.stats.files_processed} 份 · 修改{" "}
-                        {applyResult.stats.files_modified} 份 · 清理元数据{" "}
-                        {applyResult.stats.metadata_cleared} 份 · 重命名路径{" "}
-                        {applyResult.stats.items_renamed} 项
+                      <p className="mt-1 text-emerald-800 dark:text-emerald-300">
+                        {formatMsg(t.applyDoneStats, {
+                          processed: applyResult.stats.files_processed,
+                          modified: applyResult.stats.files_modified,
+                          meta: applyResult.stats.metadata_cleared,
+                          renamed: applyResult.stats.items_renamed,
+                        })}
                       </p>
-                      <p className="mt-1 font-mono text-[11px] text-emerald-700">
-                        映射表：{applyResult.map_path}
+                      <p className="mt-1 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+                        {t.mapFileLabel}
+                        {applyResult.map_path}
                       </p>
                     </div>
                   </div>
                   <button
                     type="button"
                     onClick={() => openInFileManager(applyResult.output_dir)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 font-semibold text-emerald-700 shadow-2xs hover:bg-emerald-100"
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 font-semibold text-emerald-700 shadow-2xs hover:bg-emerald-100 dark:bg-emerald-900 dark:text-emerald-100 dark:hover:bg-emerald-800"
                   >
-                    打开输出目录
+                    {t.openOutputDir}
                     <ExternalLink className="h-3.5 w-3.5" />
                   </button>
                 </div>
               </section>
             )}
           </>
-        ) : (
+        )}
+
+        {activeTab === "restore" && (
           <RestorePanel
             running={running}
             onStartTask={() => {
@@ -317,6 +411,8 @@ export default function App() {
             onError={setErrorMessage}
           />
         )}
+
+        {activeTab === "settings" && <SettingsPanel />}
       </main>
     </div>
   );
