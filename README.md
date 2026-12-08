@@ -16,7 +16,7 @@
   - **PowerPoint (`.pptx`)**：跨 Run 替换文本框、表格、递归组合形状（`GroupShape`）与演讲者备注（`notes_slide`）。
   - **PDF (`.pdf`)**：通过 PyMuPDF `add_redact_annot` + `apply_redactions` + `garbage=4, clean=True` 执行底层字符物理擦除（防复制/防全文检索残留），支持长短词重叠遮罩去重，并自动标记低文本页为「疑似扫描件需人工复核」。
   - **纯文本类 (`.md` / `.txt` / `.csv` / `.tsv` / `.json` / `.yaml` / `.xml` / `.html` / `.log` 等)**：自动识别并保留 UTF-8 / UTF-8 BOM / GB18030(GBK) / UTF-16 编码，100% 支持还原。
-  - **旧版 97–2003 Office (`.doc` / `.xls` / `.ppt`) 自动转新版**：在安全复制出的输出目录中，自动调用本机 LibreOffice、macOS 内置 `textutil`（`.doc`）或 Windows Office COM 将旧格式转为 `.docx` / `.xlsx` / `.pptx` 后直接脱敏，并清理未脱敏的旧副本（原目录零改动）。
+  - **旧版 97–2003 Office & WPS 格式 (`.doc` / `.xls` / `.ppt` / `.wps` / `.et` / `.dps`) 自动转新版**：在安全复制出的输出目录中，自动调用本机 LibreOffice、macOS 内置 `textutil`（`.doc`）或 Windows Microsoft Office / **WPS Office COM（`KWPS`/`KET`/`KWPP`）** 将旧格式转为 `.docx` / `.xlsx` / `.pptx` 后直接脱敏，并清理未脱敏的旧副本（原目录零改动）。
 - **文档元数据清理**：同步清空 Office（author / last_modified_by / comments 等）与 PDF（Info 字典 + XMP）中的作者与软件痕迹。
 - **Dry-Run 预览与误报排除**：先扫描命中项、公式告警与扫描件提示，支持在表格中取消勾选误报项后再正式执行。
 - **一键还原**：导入 `cloak_map.json` 按操作逆序 100% 还原目录结构与文件名，并支持同步还原可逆的 Word / Excel / PPT 文本内容。
