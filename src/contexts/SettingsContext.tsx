@@ -102,11 +102,14 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
   );
   const t = TRANSLATIONS[locale];
 
-  // Apply .dark class & <html lang="...">
+  // Apply .dark class, <html lang="...">, and sync native macOS/Windows menu bar language
   useEffect(() => {
     const root = document.documentElement;
     root.classList.toggle("dark", isDark);
     root.lang = locale;
+    import("../lib/sidecar")
+      .then((m) => m.syncNativeMenuLanguage(locale))
+      .catch(() => {});
   }, [isDark, locale]);
 
   // Persist settings to localStorage

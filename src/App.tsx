@@ -10,6 +10,7 @@ import {
   Settings,
   Shield,
   Sun,
+  X,
 } from "lucide-react";
 import { AutoPrivacyBar } from "./components/AutoPrivacyBar";
 import { DropZone } from "./components/DropZone";
@@ -31,6 +32,7 @@ import {
   runEngineApply,
   runEngineScan,
   subscribeEngineEvents,
+  subscribeOpenSettings,
 } from "./lib/sidecar";
 import type {
   ApplyResult,
@@ -97,9 +99,8 @@ function loadSavedWhitelist(): string {
 export default function App() {
   const { settings, t, isDark, updateSettings } = useSettings();
 
-  const [activeTab, setActiveTab] = useState<"mask" | "restore" | "settings">(
-    "mask",
-  );
+  const [activeTab, setActiveTab] = useState<"mask" | "restore">("mask");
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [sourceDir, setSourceDir] = useState("");
   const [outputDir, setOutputDir] = useState("");
   const [rules, setRules] = useState<ReplacementRule[]>(() =>
@@ -165,6 +166,28 @@ export default function App() {
 
     return () => {
       if (unlisten) unlisten();
+    };
+  }, []);
+
+  // Listen to native macOS/Windows menu 'Settings...' (Cmd+, / Ctrl+,) and keyboard shortcut
+  useEffect(() => {
+    let unlistenMenu: (() => void) | undefined;
+    subscribeOpenSettings(() => setSettingsOpen(true)).then((fn) => {
+      unlistenMenu = fn;
+    });
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        setSettingsOpen((prev) => !prev);
+      } else if (e.key === "Escape") {
+        setSettingsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (unlistenMenu) unlistenMenu();
     };
   }, []);
 
@@ -415,19 +438,16 @@ export default function App() {
                 <RotateCcw className="h-3.5 w-3.5" />
                 {t.tabRestore}
               </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab("settings")}
-                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 transition ${
-                  activeTab === "settings"
-                    ? "bg-white text-indigo-700 shadow-2xs dark:bg-slate-900 dark:text-indigo-300"
-                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
-                }`}
-              >
-                <Settings className="h-3.5 w-3.5" />
-                {t.tabSettings}
-              </button>
             </nav>
+
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(true)}
+              title={`${t.tabSettings} (${navigator.platform.toLowerCase().includes("mac") ? "⌘," : "Ctrl+,"})`}
+              className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+            >
+              <Settings className="h-4 w-4" />
+            </button>
 
             <button
               type="button"
@@ -459,13 +479,11 @@ export default function App() {
           </div>
         )}
 
-        {activeTab !== "settings" && (
-          <ProgressBar
-            running={running}
-            progress={progress}
-            warnings={liveWarnings}
-          />
-        )}
+        <ProgressBar
+          running={running}
+          progress={progress}
+          warnings={liveWarnings}
+        />
 
         {activeTab === "mask" && (
           <>
@@ -604,8 +622,30 @@ export default function App() {
           />
         )}
 
-        {activeTab === "settings" && <SettingsPanel />}
       </main>
+
+      {/* Native-style Settings Modal (opened via Cmd+, / Ctrl+, / Menu Bar / Gear Icon) */}
+      {settingsOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-xs"
+          onClick={() => setSettingsOpen(false)}
+        >
+          <div
+            className="relative max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-2xl border border-slate-200 bg-slate-50 p-6 shadow-2xl dark:border-slate-800 dark:bg-slate-950"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              onClick={() => setSettingsOpen(false)}
+              className="absolute top-4 right-4 flex h-8 w-8 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-200/70 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
+              aria-label="Close"
+            >
+              <X className="h-4 w-4" />
+            </button>
+            <SettingsPanel />
+          </div>
+        </div>
+      )}
     </div>
   );
 }

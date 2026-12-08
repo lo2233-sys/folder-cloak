@@ -1,6 +1,7 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use tauri::menu::{Menu, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{AppHandle, Emitter};
 use tauri_plugin_shell::process::CommandEvent;
 use tauri_plugin_shell::ShellExt;
@@ -9,6 +10,181 @@ use tokio::process::Command as TokioCommand;
 use uuid::Uuid;
 
 const ENGINE_EVENT_NAME: &str = "engine:event";
+const OPEN_SETTINGS_EVENT: &str = "app:open-settings";
+const MENU_ID_SETTINGS: &str = "open-settings";
+
+struct MenuLabels {
+    settings: &'static str,
+    hide: &'static str,
+    hide_others: &'static str,
+    show_all: &'static str,
+    quit: &'static str,
+    edit: &'static str,
+    undo: &'static str,
+    redo: &'static str,
+    cut: &'static str,
+    copy: &'static str,
+    paste: &'static str,
+    select_all: &'static str,
+    window: &'static str,
+    minimize: &'static str,
+    close_window: &'static str,
+}
+
+fn labels_for_locale(locale: &str) -> MenuLabels {
+    let lower = locale.to_lowercase();
+    if lower.starts_with("zh") {
+        MenuLabels {
+            settings: "设置…",
+            hide: "隐藏 Folder Cloak",
+            hide_others: "隐藏其他",
+            show_all: "全部显示",
+            quit: "退出 Folder Cloak",
+            edit: "编辑",
+            undo: "撤销",
+            redo: "重做",
+            cut: "剪切",
+            copy: "拷贝",
+            paste: "粘贴",
+            select_all: "全选",
+            window: "窗口",
+            minimize: "最小化",
+            close_window: "关闭窗口",
+        }
+    } else if lower.starts_with("ja") {
+        MenuLabels {
+            settings: "設定…",
+            hide: "Folder Cloak を隠す",
+            hide_others: "ほかを隠す",
+            show_all: "すべてを表示",
+            quit: "Folder Cloak を終了",
+            edit: "編集",
+            undo: "取り消す",
+            redo: "やり直す",
+            cut: "カット",
+            copy: "コピー",
+            paste: "ペースト",
+            select_all: "すべてを選択",
+            window: "ウインドウ",
+            minimize: "しまう",
+            close_window: "ウインドウを閉じる",
+        }
+    } else if lower.starts_with("ko") {
+        MenuLabels {
+            settings: "설정…",
+            hide: "Folder Cloak 가리기",
+            hide_others: "기타 가리기",
+            show_all: "모두 보기",
+            quit: "Folder Cloak 종료",
+            edit: "편집",
+            undo: "실행 취소",
+            redo: "실행 복귀",
+            cut: "오려두기",
+            copy: "복사하기",
+            paste: "붙여넣기",
+            select_all: "모두 선택",
+            window: "윈도우",
+            minimize: "최소화",
+            close_window: "윈도우 닫기",
+        }
+    } else if lower.starts_with("es") {
+        MenuLabels {
+            settings: "Ajustes…",
+            hide: "Ocultar Folder Cloak",
+            hide_others: "Ocultar otros",
+            show_all: "Mostrar todo",
+            quit: "Salir de Folder Cloak",
+            edit: "Edición",
+            undo: "Deshacer",
+            redo: "Rehacer",
+            cut: "Cortar",
+            copy: "Copiar",
+            paste: "Pegar",
+            select_all: "Seleccionar todo",
+            window: "Ventana",
+            minimize: "Minimizar",
+            close_window: "Cerrar ventana",
+        }
+    } else if lower.starts_with("fr") {
+        MenuLabels {
+            settings: "Réglages…",
+            hide: "Masquer Folder Cloak",
+            hide_others: "Masquer les autres",
+            show_all: "Tout afficher",
+            quit: "Quitter Folder Cloak",
+            edit: "Édition",
+            undo: "Annuler",
+            redo: "Rétablir",
+            cut: "Couper",
+            copy: "Copier",
+            paste: "Coller",
+            select_all: "Tout sélectionner",
+            window: "Fenêtre",
+            minimize: "Réduire",
+            close_window: "Fermer la fenêtre",
+        }
+    } else {
+        MenuLabels {
+            settings: "Settings…",
+            hide: "Hide Folder Cloak",
+            hide_others: "Hide Others",
+            show_all: "Show All",
+            quit: "Quit Folder Cloak",
+            edit: "Edit",
+            undo: "Undo",
+            redo: "Redo",
+            cut: "Cut",
+            copy: "Copy",
+            paste: "Paste",
+            select_all: "Select All",
+            window: "Window",
+            minimize: "Minimize",
+            close_window: "Close Window",
+        }
+    }
+}
+
+fn build_localized_menu(app: &AppHandle, locale: &str) -> tauri::Result<Menu<tauri::Wry>> {
+    let l = labels_for_locale(locale);
+
+    let settings_item = MenuItemBuilder::with_id(MENU_ID_SETTINGS, l.settings)
+        .accelerator("CmdOrCtrl+,")
+        .build(app)?;
+
+    let app_submenu = SubmenuBuilder::new(app, "Folder Cloak")
+        .item(&settings_item)
+        .separator()
+        .item(&PredefinedMenuItem::hide(app, Some(l.hide))?)
+        .item(&PredefinedMenuItem::hide_others(app, Some(l.hide_others))?)
+        .item(&PredefinedMenuItem::show_all(app, Some(l.show_all))?)
+        .separator()
+        .item(&PredefinedMenuItem::quit(app, Some(l.quit))?)
+        .build()?;
+
+    let edit_submenu = SubmenuBuilder::new(app, l.edit)
+        .item(&PredefinedMenuItem::undo(app, Some(l.undo))?)
+        .item(&PredefinedMenuItem::redo(app, Some(l.redo))?)
+        .separator()
+        .item(&PredefinedMenuItem::cut(app, Some(l.cut))?)
+        .item(&PredefinedMenuItem::copy(app, Some(l.copy))?)
+        .item(&PredefinedMenuItem::paste(app, Some(l.paste))?)
+        .item(&PredefinedMenuItem::select_all(app, Some(l.select_all))?)
+        .build()?;
+
+    let window_submenu = SubmenuBuilder::new(app, l.window)
+        .item(&PredefinedMenuItem::minimize(app, Some(l.minimize))?)
+        .item(&PredefinedMenuItem::close_window(app, Some(l.close_window))?)
+        .build()?;
+
+    Menu::with_items(app, &[&app_submenu, &edit_submenu, &window_submenu])
+}
+
+#[tauri::command]
+fn set_app_menu_language(app: AppHandle, locale: String) -> Result<(), String> {
+    let menu = build_localized_menu(&app, &locale).map_err(|e| e.to_string())?;
+    app.set_menu(menu).map_err(|e| e.to_string())?;
+    Ok(())
+}
 
 /// Resolve project root (parent of `src-tauri`) during `tauri dev`.
 fn dev_project_root() -> Option<PathBuf> {
@@ -274,11 +450,24 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_shell::init())
+        .setup(|app| {
+            let sys_lang = std::env::var("LANG").unwrap_or_else(|_| "zh_CN".to_string());
+            if let Ok(menu) = build_localized_menu(app.handle(), &sys_lang) {
+                let _ = app.set_menu(menu);
+            }
+            Ok(())
+        })
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == MENU_ID_SETTINGS {
+                let _ = app.emit(OPEN_SETTINGS_EVENT, ());
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             run_engine_scan,
             run_engine_apply,
             run_engine_restore,
-            open_path_in_file_manager
+            open_path_in_file_manager,
+            set_app_menu_language
         ])
         .run(tauri::generate_context!())
         .expect("error while running Folder Cloak Tauri application");

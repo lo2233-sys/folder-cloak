@@ -90,3 +90,23 @@ export async function openInFileManager(path: string): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke("open_path_in_file_manager", { path });
 }
+
+export async function subscribeOpenSettings(
+  handler: () => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  return listen("app:open-settings", () => {
+    handler();
+  });
+}
+
+export async function syncNativeMenuLanguage(locale: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("set_app_menu_language", { locale });
+  } catch {
+    // Ignore on platforms without menu bar support
+  }
+}
