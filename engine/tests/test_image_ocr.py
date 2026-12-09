@@ -120,13 +120,15 @@ def test_image_cli_copy_preserves_original_and_renames(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    rc, _, stderr = _run_cli("apply", "--config", str(cfg_path))
+    rc, apply_events, stderr = _run_cli("apply", "--config", str(cfg_path))
     assert rc == 0, f"apply failed: {stderr}"
     assert img_path.read_bytes() == orig_bytes
     assert (out_dir / "公司甲_发票.png").exists()
+    assert not (out_dir / "cloak_map.json").exists()
 
+    apply_res = next(e for e in apply_events if e["type"] == "result")["data"]
     rc, _, stderr = _run_cli(
-        "restore", "--map", str(out_dir / "cloak_map.json"), "--target", str(restored_dir)
+        "restore", "--map", str(apply_res["map_path"]), "--target", str(restored_dir)
     )
     assert rc == 0, f"restore failed: {stderr}"
     assert (restored_dir / "星辰科技_发票.png").exists()

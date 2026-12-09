@@ -201,7 +201,10 @@ export default function App() {
     const cleanSource = sourceDir.trim().replace(/[\\/]+$/, "");
     const suffix = settings.defaultOutputSuffix.trim() || "_masked";
     const resolvedOutput =
-      outputDir.trim() || (cleanSource ? `${cleanSource}${suffix}` : undefined);
+      outputDir.trim() ||
+      (cleanSource && suffix !== "_masked"
+        ? `${cleanSource}${suffix}`
+        : undefined);
 
     const manualRules = rules
       .filter((r) => r.find.trim().length > 0)
@@ -570,43 +573,72 @@ export default function App() {
               </>
             )}
 
-            {applyResult && (
-              <section className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-5 text-xs text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-start gap-2.5">
-                    <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    <div>
-                      <p className="text-sm font-semibold text-emerald-950 dark:text-emerald-100">
-                        {t.applyDoneTitle}
-                      </p>
-                      <p className="mt-1 text-emerald-800 dark:text-emerald-300">
-                        {formatMsg(t.applyDoneStats, {
-                          processed: applyResult.stats.files_processed,
-                          modified: applyResult.stats.files_modified,
-                          meta: applyResult.stats.metadata_cleared,
-                          renamed: applyResult.stats.items_renamed,
-                        })}
-                        {(applyResult.stats.table_cells_masked ?? 0) > 0
-                          ? ` · 表格列脱敏 ${applyResult.stats.table_cells_masked?.toLocaleString()} 格`
-                          : ""}
-                      </p>
-                      <p className="mt-1 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
-                        {t.mapFileLabel}
-                        {applyResult.map_path}
-                      </p>
+            {applyResult && (() => {
+              const preShareWarnings = (applyResult.warnings ?? []).filter(
+                (w) =>
+                  w.code === "xlsx_formula_sensitive_hit" ||
+                  w.code === "xlsx_column_formula_skipped" ||
+                  w.code === "pdf_suspected_scan",
+              );
+              return (
+                <section className="space-y-3 rounded-2xl border border-emerald-200 bg-emerald-50/70 p-5 text-xs text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="flex items-start gap-2.5">
+                      <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      <div>
+                        <p className="text-sm font-semibold text-emerald-950 dark:text-emerald-100">
+                          {t.applyDoneTitle}
+                        </p>
+                        <p className="mt-1 text-emerald-800 dark:text-emerald-300">
+                          {formatMsg(t.applyDoneStats, {
+                            processed: applyResult.stats.files_processed,
+                            modified: applyResult.stats.files_modified,
+                            meta: applyResult.stats.metadata_cleared,
+                            renamed: applyResult.stats.items_renamed,
+                          })}
+                          {(applyResult.stats.table_cells_masked ?? 0) > 0
+                            ? ` · 表格列脱敏 ${applyResult.stats.table_cells_masked?.toLocaleString()} 格`
+                            : ""}
+                        </p>
+                        <p className="mt-1.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+                          输出目录（可直接打包外发）：{applyResult.output_dir}
+                        </p>
+                        <p className="mt-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+                          {t.mapFileLabel}
+                          {applyResult.map_path}
+                          （已保存在输出目录外，请留在本机勿外发）
+                        </p>
+                      </div>
                     </div>
+                    <button
+                      type="button"
+                      onClick={() => openInFileManager(applyResult.output_dir)}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 font-semibold text-emerald-700 shadow-2xs hover:bg-emerald-100 dark:bg-emerald-900 dark:text-emerald-100 dark:hover:bg-emerald-800"
+                    >
+                      {t.openOutputDir}
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => openInFileManager(applyResult.output_dir)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 font-semibold text-emerald-700 shadow-2xs hover:bg-emerald-100 dark:bg-emerald-900 dark:text-emerald-100 dark:hover:bg-emerald-800"
-                  >
-                    {t.openOutputDir}
-                    <ExternalLink className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </section>
-            )}
+
+                  {preShareWarnings.length > 0 && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
+                      <div className="flex items-center gap-1.5 font-semibold text-amber-950 dark:text-amber-100">
+                        <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                        外发前人工复核提醒（检测到 {preShareWarnings.length} 项 Excel 公式/扫描件残留风险）
+                      </div>
+                      <ul className="mt-2 max-h-36 list-disc space-y-1 overflow-y-auto pl-5 text-[11px] text-amber-800 dark:text-amber-300">
+                        {preShareWarnings.map((w, idx) => (
+                          <li key={`${w.code}-${idx}`} className="break-all">
+                            {w.path ? <span className="font-mono font-medium">{w.path}: </span> : null}
+                            {w.message}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                </section>
+              );
+            })()}
           </>
         )}
 

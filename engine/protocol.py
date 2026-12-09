@@ -119,7 +119,15 @@ class TaskConfig:
         if output_str:
             output_dir = Path(output_str).expanduser().resolve()
         else:
-            output_dir = source_dir.parent / f"{source_dir.name}_masked"
+            # Auto-increment default output directory so repeat runs never collide
+            # with existing folders or trigger the non-empty directory safety block.
+            base_name = f"{source_dir.name}_masked"
+            candidate = source_dir.parent / base_name
+            counter = 2
+            while candidate.exists():
+                candidate = source_dir.parent / f"{base_name}_{counter}"
+                counter += 1
+            output_dir = candidate
 
         opts_raw = raw.get("options", {}) or {}
         anonymous_mode = bool(

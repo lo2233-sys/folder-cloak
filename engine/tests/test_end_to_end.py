@@ -231,6 +231,9 @@ def test_end_to_end_scan_apply_verify_restore(
     apply_result = next(e for e in apply_events if e["type"] == "result")["data"]
     map_path = Path(apply_result["map_path"])
     assert map_path.exists()
+    # Map file must be stored OUTSIDE output_dir so sharing output_dir never leaks originals
+    assert map_path == output_dir.parent / f"{output_dir.name}_cloak_map.json"
+    assert not (output_dir / "cloak_map.json").exists()
 
     # Original source directory must remain 100% untouched
     orig_nested = sample_workspace / "星辰科技_2026项目" / "核心合同_张三丰"
@@ -373,14 +376,15 @@ def test_anonymous_mode_and_restore(sample_workspace: Path, tmp_path: Path) -> N
     rc, apply_events, stderr = _run_cli("apply", "--config", str(config_path))
     assert rc == 0, f"apply failed: {stderr}"
 
-    # Verify anonymous names exist
-    masked_files = [
-        p.name for p in output_dir.rglob("*") if p.is_file() and p.name != "cloak_map.json"
-    ]
+    # Verify anonymous names exist and cloak_map.json is NOT inside output_dir
+    assert not (output_dir / "cloak_map.json").exists()
+    masked_files = [p.name for p in output_dir.rglob("*") if p.is_file()]
     assert all(name.startswith("File_") for name in masked_files)
     assert len(masked_files) == 4
 
-    map_path = output_dir / "cloak_map.json"
+    apply_result = next(e for e in apply_events if e["type"] == "result")["data"]
+    map_path = Path(apply_result["map_path"])
+    assert map_path.exists()
     rc, _, stderr = _run_cli(
         "restore", "--map", str(map_path), "--target", str(restored_dir)
     )
@@ -414,6 +418,57 @@ def test_safety_prevents_overwriting_source_dir(
     rc, events, _ = _run_cli("apply", "--config", str(config_path))
     assert rc != 0
     assert any(e["type"] == "error" for e in events)
+
+
+def test_safety_blocks_nonempty_output_dir_and_auto_increments_default(
+    sample_workspace: Path, tmp_path: Path
+) -> None:
+    existing_dir = tmp_path / "existing_important_folder"
+    existing_dir.mkdir(parents=True, exist_ok=True)
+    precious_file = existing_dir / "do_not_delete.txt"
+    precious_file.write_text("important user data", encoding="utf-8")
+
+    config_path = tmp_path / "nonempty_task.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "source_dir": str(sample_workspace),
+                "output_dir": str(existing_dir),
+                "rules": [{"find": "星辰科技", "replace": "公司甲"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc, events, _ = _run_cli("apply", "--config", str(config_path))
+    assert rc != 0
+    assert any(e["type"] == "error" for e in events)
+    # Pre-existing user file must remain 100% intact
+    assert precious_file.exists()
+    assert precious_file.read_text(encoding="utf-8") == "important user data"
+
+    # Omitting output_dir should auto-increment if <source>_masked already exists
+    first_default = sample_workspace.parent / f"{sample_workspace.name}_masked"
+    first_default.mkdir(parents=True, exist_ok=True)
+    (first_default / "keep.txt").write_text("keep", encoding="utf-8")
+
+    auto_cfg = tmp_path / "auto_task.json"
+    auto_cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(sample_workspace),
+                "rules": [{"find": "星辰科技", "replace": "公司甲"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rc2, events2, stderr2 = _run_cli("apply", "--config", str(auto_cfg))
+    assert rc2 == 0, f"auto-increment apply failed: {stderr2}"
+    res2 = next(e for e in events2 if e["type"] == "result")["data"]
+    assert Path(res2["output_dir"]).name == f"{sample_workspace.name}_masked_2"
+    assert (first_default / "keep.txt").exists()
 
 
 def test_text_formats_xlsm_and_legacy_doc_conversion(tmp_path: Path) -> None:
@@ -524,7 +579,9 @@ def test_text_formats_xlsm_and_legacy_doc_conversion(tmp_path: Path) -> None:
         assert "legacy_office_converted" in warning_codes
 
     # Verify restore brings back plain text & xlsm content + filenames
-    map_path = output_dir / "cloak_map.json"
+    assert not (output_dir / "cloak_map.json").exists()
+    apply_result = next(e for e in apply_events if e["type"] == "result")["data"]
+    map_path = Path(apply_result["map_path"])
     rc, _, stderr = _run_cli("restore", "--map", str(map_path), "--target", str(restored_dir))
     assert rc == 0, f"restore failed: {stderr}"
     assert "星辰科技有限公司" in (restored_dir / "星辰科技_说明.md").read_text(encoding="utf-8")

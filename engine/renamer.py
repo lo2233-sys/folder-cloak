@@ -26,7 +26,7 @@ from engine.scanner import CLOAK_MAP_FILENAME, _is_excluded, _rel_posix
 
 
 def _validate_output_dir(source_dir: Path, output_dir: Path) -> None:
-    """Strictly prevent overwriting or nesting inside the original source directory."""
+    """Strictly prevent overwriting source_dir or any existing non-empty directory."""
     if not source_dir.exists() or not source_dir.is_dir():
         raise FileNotFoundError(f"Source directory does not exist: {source_dir}")
 
@@ -45,6 +45,15 @@ def _validate_output_dir(source_dir: Path, output_dir: Path) -> None:
         raise ValueError(
             "安全拦截：output_dir 不能是 source_dir 的父目录。"
         )
+    if out_resolved.exists():
+        if not out_resolved.is_dir():
+            raise ValueError(
+                f"安全拦截：输出路径已存在且不是目录: {out_resolved}"
+            )
+        if any(out_resolved.iterdir()):
+            raise ValueError(
+                "安全拦截：输出目录已存在且非空，为防止误删已有文件，请选择一个尚不存在的新目录（或空目录）。"
+            )
 
 
 def _unique_name(parent: Path, desired_name: str, is_dir: bool) -> str:
@@ -67,11 +76,12 @@ def _unique_name(parent: Path, desired_name: str, is_dir: bool) -> str:
 
 
 def apply_task(config: TaskConfig) -> dict[str, Any]:
-    """Copy source_dir -> output_dir, sanitize documents, rename bottom-up, write cloak_map.json."""
+    """Copy source_dir -> output_dir, sanitize documents, rename bottom-up, write sibling cloak_map.json."""
     _validate_output_dir(config.source_dir, config.output_dir)
 
+    # Safe: _validate_output_dir guarantees output_dir either doesn't exist or is completely empty
     if config.output_dir.exists():
-        shutil.rmtree(config.output_dir)
+        config.output_dir.rmdir()
 
     emit_progress("copy", 0, 1, path=str(config.source_dir), message="正在复制原目录到安全输出目录")
     shutil.copytree(config.source_dir, config.output_dir)
@@ -315,7 +325,9 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
         "warnings": warnings_summary,
     }
 
-    map_path = out_root / CLOAK_MAP_FILENAME
+    # Store cloak_map.json OUTSIDE output_dir (as a sibling file) so output_dir can be
+    # zipped and shared directly without ever leaking original names or replacement rules!
+    map_path = out_root.parent / f"{out_root.name}_{CLOAK_MAP_FILENAME}"
     map_path.write_text(
         json.dumps(map_payload, ensure_ascii=False, indent=2),
         encoding="utf-8",
@@ -377,19 +389,19 @@ def restore_task(
     # Determine whether target_dir already holds the masked files or is a fresh destination.
     target_has_files = resolved_target.exists() and any(resolved_target.iterdir())
     if not target_has_files:
-        masked_src = resolved_map.parent
+        # Prefer recorded output_dir (sibling cloak_map.json layout); fallback to map parent for legacy maps
         recorded_out = map_data.get("output_dir")
-        if recorded_out and Path(recorded_out).exists() and not any(
-            p.name != CLOAK_MAP_FILENAME for p in masked_src.iterdir()
-        ):
+        if recorded_out and Path(recorded_out).exists():
             masked_src = Path(recorded_out)
+        else:
+            masked_src = resolved_map.parent
 
         if not masked_src.exists():
             raise FileNotFoundError(
                 f"Masked directory not found to restore from: {masked_src}"
             )
         if resolved_target.exists():
-            shutil.rmtree(resolved_target)
+            resolved_target.rmdir()
         emit_progress(
             "copy",
             0,

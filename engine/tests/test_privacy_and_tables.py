@@ -230,9 +230,11 @@ def test_large_excel_column_profiling_and_four_strategies(tmp_path: Path) -> Non
     finally:
         out_wb.close()
 
-    # 3. Verify 100% restoration of consistent_code column via cloak_map.json
+    # 3. Verify 100% restoration of consistent_code column via external *_cloak_map.json
+    assert not (out_dir / "cloak_map.json").exists()
+    apply_res = next(e for e in apply_events if e["type"] == "result")["data"]
     rc, _, stderr = _run_cli(
-        "restore", "--map", str(out_dir / "cloak_map.json"), "--target", str(restored_dir)
+        "restore", "--map", str(apply_res["map_path"]), "--target", str(restored_dir)
     )
     assert rc == 0, f"restore failed: {stderr}"
     r_wb = load_workbook(str(restored_dir / "员工台账.xlsx"), data_only=False)
