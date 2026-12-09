@@ -41,6 +41,7 @@ const TYPE_BADGE: Record<PrivacyEntityType, { zh: string; en: string }> = {
   person: { zh: "姓名", en: "Name" },
   org: { zh: "机构/公司", en: "Org" },
   address: { zh: "地址", en: "Address" },
+  other: { zh: "其他（站点/点位/项目·默认不勾选）", en: "Other (Sites / Projects · Opt-in)" },
 };
 
 export function SmartPreviewPanel({

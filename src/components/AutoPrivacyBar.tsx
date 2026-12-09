@@ -22,6 +22,7 @@ const ENTITY_LABELS: Record<string, Record<PrivacyEntityType, string>> = {
     person: "姓名",
     org: "公司/机构",
     address: "地址",
+    other: "其他（站点/点位/项目）",
   },
   en: {
     id_number: "ID / SSN / NIR",
@@ -31,6 +32,7 @@ const ENTITY_LABELS: Record<string, Record<PrivacyEntityType, string>> = {
     person: "Name",
     org: "Organization",
     address: "Address",
+    other: "Other (Sites / Projects)",
   },
 };
 
@@ -42,6 +44,7 @@ const ALL_TYPES: PrivacyEntityType[] = [
   "person",
   "org",
   "address",
+  "other",
 ];
 
 export function AutoPrivacyBar({

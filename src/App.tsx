@@ -75,6 +75,7 @@ const ALL_PRIVACY_TYPES: PrivacyEntityType[] = [
   "person",
   "org",
   "address",
+  "other",
 ];
 
 function loadSavedRules(remember: boolean): ReplacementRule[] {
@@ -331,7 +332,10 @@ export default function App() {
 
       const initEnts = new Set<string>();
       for (const ent of res.detected_entities ?? []) {
-        initEnts.add(makeEntityKey(ent));
+        // 'other' (sites/points/projects) is opt-in only: unchecked by default
+        if (ent.entity_type !== "other") {
+          initEnts.add(makeEntityKey(ent));
+        }
       }
       setSelectedEntityKeys(initEnts);
       if (openModalAfter) {

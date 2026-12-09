@@ -17,7 +17,7 @@ from engine.handlers import (
     process_document,
 )
 from engine.handlers.legacy_converter import LEGACY_OFFICE_MAP
-from engine.privacy_detector import PrivacyDetector
+from engine.privacy_detector import OPT_IN_ONLY_ENTITY_TYPES, PrivacyDetector
 from engine.protocol import (
     ReplacementRule,
     TaskConfig,
@@ -149,6 +149,8 @@ def _auto_enrich_config_if_needed(config: TaskConfig) -> tuple[list[ReplacementR
     scan_data = scan_directory(config, quiet=True)
     existing_finds = {r.find for r in rules}
     for ent in scan_data.get("detected_entities", []):
+        if ent.get("entity_type") in OPT_IN_ONLY_ENTITY_TYPES:
+            continue
         val = ent.get("value", "")
         mask = ent.get("suggested_mask", "")
         if val and val not in existing_finds:
@@ -431,6 +433,8 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                 rules_added = False
                 for chunk in detected_chunks:
                     for ent in detector.extract(chunk):
+                        if ent.entity_type in OPT_IN_ONLY_ENTITY_TYPES:
+                            continue
                         if ent.value and ent.value not in existing_rule_finds:
                             effective_rules.append(
                                 ReplacementRule(

@@ -293,3 +293,64 @@ def test_f17_table_column_strategy_respects_whitelist(tmp_path: Path) -> None:
     finally:
         out_wb.close()
 
+
+def test_other_category_extraction_filtering_and_opt_in_only(tmp_path: Path) -> None:
+    """'other' extracts site/point/project nouns, rejects stopwords, and is NEVER auto-applied."""
+    text = (
+        "本项目位于白鹤滩水文站和上游监测点之间，含D站与Station D调度数据；"
+        "不含火车站、终点站、官方网站、重点项目、核心工程等常见词。"
+        "联系人邮箱：ops@example.com"
+    )
+    detector = PrivacyDetector()
+    entities = detector.extract(text)
+    other_vals = {e.value for e in entities if e.entity_type == "other"}
+
+    assert "白鹤滩水文站" in other_vals
+    assert "上游监测点" in other_vals
+    assert "D站" in other_vals
+    assert "Station D" in other_vals
+
+    # Generic / noisy phrases must NOT be flagged
+    for noisy in ("火车站", "终点站", "官方网站", "重点项目", "核心工程"):
+        assert noisy not in other_vals
+
+    # Direct apply with auto_detect=True (skipping preview) must mask email,
+    # but MUST NOT auto-mask opt-in-only 'other' entities!
+    src_dir = tmp_path / "optin_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    doc = src_dir / "note.txt"
+    doc.write_text(text, encoding="utf-8")
+
+    out_dir = tmp_path / "optin_out"
+    cfg_path = tmp_path / "optin_apply.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [],
+                "options": {
+                    "auto_detect": True,
+                    "rename_files": False,
+                    "rename_dirs": False,
+                    "replace_content": True,
+                    "clear_metadata": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc, _events, stderr = _run_cli("apply", "--config", str(cfg_path))
+    assert rc == 0, f"apply failed: {stderr}"
+
+    out_text = (out_dir / "note.txt").read_text(encoding="utf-8")
+    # Standard privacy entity (email) IS auto-masked
+    assert "ops@example.com" not in out_text
+    # Opt-in-only 'other' entities remain untouched unless user explicitly selects them
+    assert "白鹤滩水文站" in out_text
+    assert "D站" in out_text
+    assert "Station D" in out_text
+
+

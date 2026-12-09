@@ -25,6 +25,7 @@ const CATEGORY_ORDER: PrivacyEntityType[] = [
   "email",
   "bank_card",
   "address",
+  "other",
 ];
 
 const CATEGORY_META: Record<
@@ -72,6 +73,12 @@ const CATEGORY_META: Record<
     en: "Addresses",
     badgeClass:
       "bg-teal-100 text-teal-700 dark:bg-teal-950/70 dark:text-teal-300",
+  },
+  other: {
+    zh: "其他（站点/点位/项目·默认不勾选）",
+    en: "Other (Sites / Projects · Opt-in)",
+    badgeClass:
+      "bg-slate-200 text-slate-700 dark:bg-slate-700 dark:text-slate-200",
   },
 };
 

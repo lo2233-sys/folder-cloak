@@ -5,7 +5,8 @@ export type PrivacyEntityType =
   | "email"
   | "person"
   | "org"
-  | "address";
+  | "address"
+  | "other";
 
 export type TableColumnStrategy =
   | "partial_mask"

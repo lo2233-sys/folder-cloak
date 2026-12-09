@@ -89,6 +89,7 @@ class TaskOptions:
             "person",
             "org",
             "address",
+            "other",
         ]
     )
     whitelist: list[str] = field(default_factory=list)
@@ -152,6 +153,7 @@ class TaskConfig:
                 "person",
                 "org",
                 "address",
+                "other",
             ]
         )
         whitelist_raw = opts_raw.get("whitelist") or raw.get("whitelist") or []
