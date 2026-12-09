@@ -214,17 +214,25 @@ export default function App() {
         case_sensitive: r.case_sensitive,
       }));
 
-    // Merge checked auto-detected document entities into apply rules (strictly isolated from Excel column values!)
+    const currentWhitelist = parseWhitelist();
+    const wlLower = new Set(currentWhitelist.map((w) => w.toLowerCase()));
+    const enabledTypeSet = new Set(autoDetectTypes);
+    const hasValidScanForSmart = Boolean(includeSmartSelections && autoDetect && scanResult);
+
+    // Merge checked auto-detected document entities ONLY when autoDetect is currently ON
+    // and respecting current enabled types & whitelist (F16).
     const autoEntityRules: Array<{
       find: string;
       replace: string;
       case_sensitive?: boolean;
     }> = [];
-    if (includeSmartSelections && scanResult?.detected_entities) {
+    if (hasValidScanForSmart && scanResult?.detected_entities) {
       const existingFinds = new Set(manualRules.map((r) => r.find));
       for (const ent of scanResult.detected_entities) {
         if (
           selectedEntityKeys.has(makeEntityKey(ent)) &&
+          enabledTypeSet.has(ent.entity_type) &&
+          !wlLower.has(ent.value.trim().toLowerCase()) &&
           !existingFinds.has(ent.value)
         ) {
           autoEntityRules.push({
@@ -238,8 +246,9 @@ export default function App() {
     }
 
     const tableStrategiesPayload: TableColumnStrategyInput[] = [];
-    if (includeSmartSelections && scanResult?.table_columns) {
+    if (hasValidScanForSmart && scanResult?.table_columns) {
       for (const col of scanResult.table_columns) {
+        if (!enabledTypeSet.has(col.entity_type)) continue;
         const key = makeColumnKey(col);
         const strategy = columnStrategies[key] ?? col.default_strategy;
         tableStrategiesPayload.push({
@@ -252,6 +261,13 @@ export default function App() {
       }
     }
 
+    // F04: If user skipped Dry-Run Preview (scanResult is null) while autoDetect is ON,
+    // keep options.auto_detect=true so the backend runs auto-detection automatically.
+    // If user already reviewed scanResult, pass auto_detect=false so unchecked items stay excluded.
+    const backendAutoDetect = includeSmartSelections
+      ? autoDetect && !scanResult
+      : autoDetect;
+
     return {
       source_dir: cleanSource,
       output_dir: resolvedOutput,
@@ -262,9 +278,9 @@ export default function App() {
         anonymous_dir_prefix: settings.anonymousDirPrefix || "Dir_",
         scanned_pdf_min_chars: settings.scannedPdfMinChars,
         pdf_redact_fallback: settings.pdfRedactFallback || "***",
-        auto_detect: autoDetect,
+        auto_detect: backendAutoDetect,
         auto_detect_types: autoDetectTypes,
-        whitelist: parseWhitelist(),
+        whitelist: currentWhitelist,
       },
       exclude_paths: Array.from(excludedPaths),
       table_column_strategies: tableStrategiesPayload,
@@ -498,6 +514,9 @@ export default function App() {
                 setSourceDir(p);
                 setScanResult(null);
                 setApplyResult(null);
+                setExcludedPaths(new Set());
+                setColumnStrategies({});
+                setSelectedEntityKeys(new Set());
               }}
               onOutputChange={setOutputDir}
               onError={setErrorMessage}
@@ -508,9 +527,18 @@ export default function App() {
               selectedTypes={autoDetectTypes}
               whitelistText={whitelistText}
               disabled={running}
-              onToggleEnabled={setAutoDetect}
-              onToggleType={handleTogglePrivacyType}
-              onWhitelistChange={setWhitelistText}
+              onToggleEnabled={(next) => {
+                setAutoDetect(next);
+                setScanResult(null);
+              }}
+              onToggleType={(typeKey) => {
+                handleTogglePrivacyType(typeKey);
+                setScanResult(null);
+              }}
+              onWhitelistChange={(val) => {
+                setWhitelistText(val);
+                setScanResult(null);
+              }}
             />
 
             <RuleEditor
@@ -575,13 +603,15 @@ export default function App() {
 
             {applyResult && (() => {
               const preShareWarnings = (applyResult.warnings ?? []).filter(
-                (w) =>
-                  w.code === "xlsx_formula_sensitive_hit" ||
-                  w.code === "xlsx_column_formula_skipped" ||
-                  w.code === "pdf_suspected_scan",
+                (w) => w.code !== "legacy_office_converted",
               );
+              const hasReviewIssues = preShareWarnings.length > 0;
               return (
-                <section className="space-y-3 rounded-2xl border border-emerald-200 bg-emerald-50/70 p-5 text-xs text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200">
+                <section className={`space-y-3 rounded-2xl border p-5 text-xs ${
+                  hasReviewIssues
+                    ? "border-amber-200 bg-amber-50/60 text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
+                    : "border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200"
+                }`}>
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-start gap-2.5">
                       <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />

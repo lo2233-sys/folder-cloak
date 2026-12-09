@@ -663,3 +663,335 @@ def test_restore_sibling_map_never_copies_parent_dir_and_protects_saved_map(
     assert map1.exists()
 
 
+def test_f01_docx_50x3_table_all_cells_replaced(tmp_path: Path) -> None:
+    """F01: 50x3 plain Word table must replace all 150 cells with 0 remaining."""
+    src_dir = tmp_path / "docx_table"
+    src_dir.mkdir()
+    docx_path = src_dir / "table50.docx"
+
+    doc = Document()
+    table = doc.add_table(rows=50, cols=3)
+    for r in range(50):
+        for c in range(3):
+            table.cell(r, c).text = "星辰标的"
+    doc.save(str(docx_path))
+
+    out_dir = tmp_path / "docx_table_out"
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [{"find": "星辰标的", "replace": "脱敏值"}],
+                "options": {"replace_content": True, "clear_metadata": True},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rc, _, stderr = _run_cli("apply", "--config", str(cfg))
+    assert rc == 0, stderr
+
+    out_doc = Document(str(out_dir / "table50.docx"))
+    remaining = sum(
+        1 for r in range(50) for c in range(3) if "星辰标的" in out_doc.tables[0].cell(r, c).text
+    )
+    replaced = sum(
+        1 for r in range(50) for c in range(3) if out_doc.tables[0].cell(r, c).text == "脱敏值"
+    )
+    assert remaining == 0
+    assert replaced == 150
+
+
+def test_f20_docx_mixed_run_preserves_inline_image(tmp_path: Path) -> None:
+    """F20: Mixed Run containing text + inline image must preserve the inline image."""
+    import io
+    from PIL import Image
+
+    src_dir = tmp_path / "docx_img"
+    src_dir.mkdir()
+    docx_path = src_dir / "inline_img.docx"
+
+    doc = Document()
+    img_buf = io.BytesIO()
+    Image.new("RGB", (40, 20), (10, 120, 200)).save(img_buf, format="PNG")
+    img_buf.seek(0)
+    p = doc.add_paragraph()
+    run = p.add_run("Before 星辰标的 ")
+    run.add_picture(img_buf)
+    doc.save(str(docx_path))
+
+    out_dir = tmp_path / "docx_img_out"
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [{"find": "星辰标的", "replace": "脱敏值"}],
+                "options": {"replace_content": True, "clear_metadata": True},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rc, _, stderr = _run_cli("apply", "--config", str(cfg))
+    assert rc == 0, stderr
+
+    out_doc = Document(str(out_dir / "inline_img.docx"))
+    assert "脱敏值" in out_doc.paragraphs[0].text
+    assert "星辰标的" not in out_doc.paragraphs[0].text
+    assert len(out_doc.inline_shapes) == 1
+
+
+def test_f02_f21_pdf_ocr_image_pixel_redaction_and_case_sensitive_multiline(
+    tmp_path: Path,
+) -> None:
+    """F02: OCR PDF erases embedded image pixels. F21: Case-sensitive multi-line phrase match."""
+    import io
+    from PIL import Image, ImageDraw
+
+    src_dir = tmp_path / "pdf_audit"
+    src_dir.mkdir()
+    pdf_path = src_dir / "scan_ocr.pdf"
+
+    scan_im = Image.new("RGB", (400, 120), (255, 255, 255))
+    draw = ImageDraw.Draw(scan_im)
+    draw.rectangle((40, 30, 260, 70), fill=(0, 0, 0))
+    img_bytes = io.BytesIO()
+    scan_im.save(img_bytes, format="PNG")
+
+    doc = pymupdf.open()
+    page = doc.new_page(width=400, height=260)
+    page.insert_image(pymupdf.Rect(0, 0, 400, 120), stream=img_bytes.getvalue())
+    page.insert_text((50, 60), "ALPHA_LABEL", fontsize=18, render_mode=3)
+    page.insert_text((40, 160), "Project Alpha", fontsize=12)
+    page.insert_text((40, 176), "BravoTag", fontsize=12)
+    page.insert_text((40, 210), "project alpha", fontsize=12)
+    page.insert_text((40, 226), "bravotag", fontsize=12)
+    doc.save(str(pdf_path))
+    doc.close()
+
+    with pymupdf.open(str(pdf_path)) as orig_pdf:
+        orig_xref = orig_pdf[0].get_images()[0][0]
+        orig_img_bytes = orig_pdf.extract_image(orig_xref)["image"]
+
+    out_dir = tmp_path / "pdf_audit_out"
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [
+                    {"find": "ALPHA_LABEL", "replace": "MASKED", "case_sensitive": True},
+                    {"find": "Project Alpha BravoTag", "replace": "MASKED_P", "case_sensitive": True},
+                ],
+                "options": {"replace_content": True, "clear_metadata": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc, _, stderr = _run_cli("apply", "--config", str(cfg))
+    assert rc == 0, stderr
+
+    with pymupdf.open(str(out_dir / "scan_ocr.pdf")) as out_pdf:
+        p = out_pdf[0]
+        txt = p.get_text("text")
+        assert "ALPHA_LABEL" not in txt
+        assert "BravoTag" not in txt
+        assert "bravotag" in txt
+        imgs = p.get_images()
+        if imgs:
+            new_img_bytes = out_pdf.extract_image(imgs[0][0])["image"]
+            assert new_img_bytes != orig_img_bytes
+
+
+def test_f09_f14_f19_xlsx_comments_links_sheet_formula_sync_and_pptx_chart_notes(
+    tmp_path: Path,
+) -> None:
+    """F09/F14: Excel comments, hyperlinks, sheet rename formula sync. F09/F19: PPT chart & single-pass notes."""
+    from openpyxl.comments import Comment
+    from openpyxl.workbook.defined_name import DefinedName
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    src_dir = tmp_path / "office_audit"
+    src_dir.mkdir()
+
+    xlsx_path = src_dir / "report.xlsx"
+    wb = Workbook()
+    ws1 = wb.active
+    ws1.title = "星辰数据"
+    ws1["A1"] = 100
+    ws1["A2"] = "链接"
+    ws1["A2"].hyperlink = "docs/星辰_附件.pdf"
+    ws1["A2"].comment = Comment("星辰批注", "张三丰")
+    ws2 = wb.create_sheet("汇总")
+    ws2["B1"] = "='星辰数据'!A1*2"
+    wb.defined_names.add(DefinedName("TotalRef", attr_text="'星辰数据'!$A$1"))
+    wb.save(str(xlsx_path))
+    wb.close()
+
+    pptx_path = src_dir / "deck.pptx"
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    chart_data = CategoryChartData()
+    chart_data.categories = ["星辰部门", "其他"]
+    chart_data.add_series("星辰营收", (10.0, 20.0))
+    chart_shape = slide.shapes.add_chart(
+        XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1), Inches(4), Inches(3), chart_data
+    )
+    chart_shape.chart.has_title = True
+    chart_shape.chart.chart_title.text_frame.text = "星辰图表标题"
+    slide.notes_slide.notes_text_frame.text = "Notes for Alpha"
+    prs.save(str(pptx_path))
+
+    out_dir = tmp_path / "office_audit_out"
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [
+                    {"find": "星辰", "replace": "公司甲"},
+                    {"find": "Alpha", "replace": "Beta"},
+                    {"find": "Beta", "replace": "Gamma"},
+                ],
+                "options": {"replace_content": True, "clear_metadata": True},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rc, _, stderr = _run_cli("apply", "--config", str(cfg))
+    assert rc == 0, stderr
+
+    out_wb = load_workbook(str(out_dir / "report.xlsx"), data_only=False)
+    try:
+        assert "公司甲数据" in out_wb.sheetnames
+        assert out_wb["汇总"]["B1"].value == "='公司甲数据'!A1*2"
+        assert "公司甲数据" in out_wb.defined_names["TotalRef"].attr_text
+        c_ws = out_wb["公司甲数据"]
+        assert c_ws["A2"].hyperlink.target == "docs/公司甲_附件.pdf"
+        assert c_ws["A2"].comment.text == "公司甲批注"
+        assert "张三丰" not in str(c_ws["A2"].comment.author or "")
+        assert c_ws["A2"].comment.author in ("", "None", None)
+    finally:
+        out_wb.close()
+
+    out_prs = Presentation(str(out_dir / "deck.pptx"))
+    out_slide = out_prs.slides[0]
+    assert out_slide.notes_slide.notes_text_frame.text == "Notes for Beta"
+    chart_xml = out_slide.shapes[0].chart._chartSpace.xml
+    assert "星辰" not in chart_xml
+    assert "公司甲图表标题" in chart_xml
+    assert "公司甲营收" in chart_xml
+    assert "公司甲部门" in chart_xml
+
+
+def test_f04_f05_f06_f08_f11_f12_f13_security_and_restore_hardening(
+    tmp_path: Path,
+) -> None:
+    """Verify F04 auto-detect direct apply, F05 scoped restore, F06 path safety,
+    F08 converter naming, F11 map overwrite block, F12 historical map exclusion, F13 ambiguous restore."""
+    from engine.handlers.legacy_converter import _pick_non_colliding_target
+    from engine.renamer import _validate_single_entry_name
+
+    # F08: non-colliding target helper
+    coll_dir = tmp_path / "f08_coll"
+    coll_dir.mkdir()
+    (coll_dir / "contract.docx").write_text("existing", encoding="utf-8")
+    picked, had_collision = _pick_non_colliding_target(coll_dir / "contract.doc", ".docx")
+    assert had_collision is True
+    assert picked.name == "contract_converted.docx"
+
+    # F06: entry name validation rejects path separators
+    with pytest.raises(ValueError):
+        _validate_single_entry_name("sub/name.txt")
+
+    # F04 + F12: direct apply with auto_detect=True + historical map exclusion
+    src_dir = tmp_path / "f04_src"
+    src_dir.mkdir()
+    (src_dir / "note.txt").write_text("手机: 13812345678, 邮箱: alice@example.com", encoding="utf-8")
+    (src_dir / "old_cloak_map.json").write_text('{"version": 1}', encoding="utf-8")
+
+    out_dir = tmp_path / "f04_out"
+    cfg_f04 = tmp_path / "f04_cfg.json"
+    cfg_f04.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [],
+                "options": {"auto_detect": True, "replace_content": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc, events, stderr = _run_cli("apply", "--config", str(cfg_f04))
+    assert rc == 0, stderr
+    out_txt = (out_dir / "note.txt").read_text(encoding="utf-8")
+    assert "13812345678" not in out_txt
+    assert "alice@example.com" not in out_txt
+    assert not (out_dir / "old_cloak_map.json").exists()
+    warn_codes = {e["code"] for e in events if e["type"] == "warning"}
+    assert "historical_map_excluded" in warn_codes
+
+    # F11: Manual output_dir blocked if sibling *_cloak_map.json already exists
+    f11_out = tmp_path / "f11_out"
+    f11_existing_map = tmp_path / "f11_out_cloak_map.json"
+    f11_existing_map.write_text('{"keep": true}', encoding="utf-8")
+    cfg_f11 = tmp_path / "f11_cfg.json"
+    cfg_f11.write_text(
+        json.dumps({"source_dir": str(src_dir), "output_dir": str(f11_out), "rules": []}),
+        encoding="utf-8",
+    )
+    rc11, events11, _ = _run_cli("apply", "--config", str(cfg_f11))
+    assert rc11 != 0
+    assert any(e["type"] == "error" for e in events11)
+    assert f11_existing_map.read_text(encoding="utf-8") == '{"keep": true}'
+
+    # F05 + F13: Many-to-one rule skips ambiguous reverse & restore skips untouched/excluded files
+    f13_src = tmp_path / "f13_src"
+    f13_src.mkdir()
+    (f13_src / "a.txt").write_text("Alice and Bob and UniqueX", encoding="utf-8")
+    (f13_src / "untouched.txt").write_text("UniqueMask already here", encoding="utf-8")
+    f13_out = tmp_path / "f13_out"
+    cfg_f13 = tmp_path / "f13_cfg.json"
+    cfg_f13.write_text(
+        json.dumps(
+            {
+                "source_dir": str(f13_src),
+                "output_dir": str(f13_out),
+                "rules": [
+                    {"find": "Alice", "replace": "SAME_MASK"},
+                    {"find": "Bob", "replace": "SAME_MASK"},
+                    {"find": "UniqueX", "replace": "UniqueMask"},
+                ],
+                "options": {"replace_content": True, "exclude_paths": ["untouched.txt"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc13, ev13, stderr13 = _run_cli("apply", "--config", str(cfg_f13))
+    assert rc13 == 0, stderr13
+    map13 = Path(next(e for e in ev13 if e["type"] == "result")["data"]["map_path"])
+    f13_restored = tmp_path / "f13_restored"
+    rc_r13, ev_r13, stderr_r13 = _run_cli(
+        "restore", "--map", str(map13), "--target", str(f13_restored)
+    )
+    assert rc_r13 == 0, stderr_r13
+    r_warns = {e["code"] for e in ev_r13 if e["type"] == "warning"}
+    assert "restore_ambiguous_rule" in r_warns
+    restored_a = (f13_restored / "a.txt").read_text(encoding="utf-8")
+    assert "UniqueX" in restored_a
+    assert "SAME_MASK" in restored_a
+    assert (f13_restored / "untouched.txt").read_text(encoding="utf-8") == "UniqueMask already here"
+
+
+
+
+

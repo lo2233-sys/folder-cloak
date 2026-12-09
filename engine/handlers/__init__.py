@@ -128,7 +128,7 @@ def process_document(
             )
             return res
 
-        # Remove the unmasked legacy copy inside output_dir so no plaintext leaks
+        # Remove the unmasked legacy copy inside output_dir only after verified conversion
         if file_path.exists() and file_path != converted_path:
             file_path.unlink(missing_ok=True)
 
@@ -137,12 +137,17 @@ def process_document(
             inner_res = HandlerResult()
         inner_res.modified = True
         inner_res.converted_path = converted_path
+        renamed_note = (
+            f"（因存在同名 {target_ext}，已安全另存为 {converted_path.name}）"
+            if converted_path.name != file_path.with_suffix(target_ext).name
+            else ""
+        )
         inner_res.warnings.insert(
             0,
             {
                 "code": "legacy_office_converted",
                 "message": (
-                    f"已通过 {backend} 自动将旧版 {ext} 转为 {target_ext} 并完成正文脱敏"
+                    f"已通过 {backend} 自动将旧版 {ext} 转为 {target_ext}{renamed_note} 并完成正文脱敏"
                 ),
             },
         )

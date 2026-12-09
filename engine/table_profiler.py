@@ -197,11 +197,18 @@ def _infer_column_type_by_sampling(samples: list[str]) -> str | None:
     return None
 
 
+def _is_whitelisted_cell(val: str, whitelist_lower: set[str]) -> bool:
+    if not whitelist_lower:
+        return False
+    return val.strip().lower() in whitelist_lower
+
+
 def profile_workbook(
     file_path: Path,
     rel_path: str,
     enabled_types: set[str],
     sample_rows: int = 80,
+    whitelist: list[str] | None = None,
 ) -> tuple[list[ColumnProfile], list[str]]:
     """Stream-profile an Excel workbook using read_only=True in milliseconds.
 
@@ -271,10 +278,13 @@ def profile_workbook(
                 if detected_type not in enabled_types:
                     continue
 
+                wl_lower = {w.strip().lower() for w in (whitelist or []) if w.strip()}
                 preview_samples = [
                     {
                         "original": s,
-                        "masked": format_partial_mask(s, detected_type),
+                        "masked": s
+                        if _is_whitelisted_cell(s, wl_lower)
+                        else format_partial_mask(s, detected_type),
                     }
                     for s in samples[:3]
                 ]
@@ -305,6 +315,7 @@ def apply_workbook_column_strategies(
     strategies: list[dict[str, Any]],
     consistent_code_maps: dict[str, dict[str, str]],
     on_batch_progress: Any | None = None,
+    whitelist: list[str] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Apply per-column strategies to a copied Excel workbook in output_dir.
 
@@ -340,6 +351,7 @@ def apply_workbook_column_strategies(
 
                 code_map = consistent_code_maps.setdefault(etype, {})
                 prefix = _CODE_PREFIX.get(etype, "ITEM_")
+                wl_lower = {w.strip().lower() for w in (whitelist or []) if w.strip()}
 
                 for row_idx in range(2, max_row + 1):
                     cell = ws.cell(row=row_idx, column=col_idx)
@@ -352,6 +364,9 @@ def apply_workbook_column_strategies(
 
                     if isinstance(val, str) and val.startswith("="):
                         formula_skipped += 1
+                        continue
+
+                    if _is_whitelisted_cell(s_val, wl_lower):
                         continue
 
                     if strategy == "clear_column":

@@ -97,12 +97,38 @@ class ReplacementEngine:
         parts.append(text[last:])
         return "".join(parts), counts
 
-    def build_reverse_engine(self) -> "ReplacementEngine":
+    def find_reverse_ambiguities(self) -> tuple[set[str], list[str]]:
+        """Detect replacement values that cannot be unambiguously reversed (many-to-one or empty)."""
+        by_replace: dict[str, list[str]] = {}
+        empty_finds: list[str] = []
+        for r in self.rules:
+            if not r.replace:
+                empty_finds.append(r.find)
+                continue
+            by_replace.setdefault(r.replace, []).append(r.find)
+
+        ambiguous: set[str] = set()
+        warnings: list[str] = []
+        for rep, finds in by_replace.items():
+            unique_finds = list(dict.fromkeys(finds))
+            if len(unique_finds) > 1:
+                ambiguous.add(rep)
+                warnings.append(
+                    f"替换词 '{rep}' 对应多个原词 {unique_finds}（多对一映射），无法准确反向还原，已跳过该词的正文还原"
+                )
+        if empty_finds:
+            warnings.append(
+                f"原词 {empty_finds} 被替换为空字符串，无法反向还原正文"
+            )
+        return ambiguous, warnings
+
+    def build_reverse_engine(self, skip_ambiguous: bool = True) -> "ReplacementEngine":
         """Build a reverse engine (replace -> find) for reversible text restoration."""
+        ambiguous, _ = self.find_reverse_ambiguities() if skip_ambiguous else (set(), [])
         reverse_rules: list[ReplacementRule] = []
         seen: set[str] = set()
         for r in self.rules:
-            if not r.replace or r.replace in seen:
+            if not r.replace or r.replace in seen or r.replace in ambiguous:
                 continue
             seen.add(r.replace)
             reverse_rules.append(

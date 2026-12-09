@@ -244,3 +244,52 @@ def test_large_excel_column_profiling_and_four_strategies(tmp_path: Path) -> Non
         assert r_ws["B3"].value == "张三丰"
     finally:
         r_wb.close()
+
+
+def test_f17_table_column_strategy_respects_whitelist(tmp_path: Path) -> None:
+    """F17: Whitelisted values in profiled Excel columns must remain untouched."""
+    from engine.table_profiler import apply_workbook_column_strategies
+
+    xlsx_path = tmp_path / "whitelist_table.xlsx"
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "名单"
+    ws.append(["姓名", "手机号"])
+    ws.append(["张三丰", "13812345678"])
+    ws.append(["白名单人员", "13900001111"])
+    wb.save(str(xlsx_path))
+    wb.close()
+
+    strategies = [
+        {
+            "path": "whitelist_table.xlsx",
+            "sheet": "名单",
+            "col_index": 1,
+            "entity_type": "person",
+            "strategy": "consistent_code",
+        },
+        {
+            "path": "whitelist_table.xlsx",
+            "sheet": "名单",
+            "col_index": 2,
+            "entity_type": "phone",
+            "strategy": "partial_mask",
+        },
+    ]
+    apply_workbook_column_strategies(
+        xlsx_path,
+        strategies,
+        {},
+        whitelist=["白名单人员", "13900001111"],
+    )
+
+    out_wb = load_workbook(str(xlsx_path), data_only=False)
+    try:
+        out_ws = out_wb["名单"]
+        assert str(out_ws["A2"].value).startswith("Person_")
+        assert "****" in str(out_ws["B2"].value)
+        assert out_ws["A3"].value == "白名单人员"
+        assert out_ws["B3"].value == "13900001111"
+    finally:
+        out_wb.close()
+

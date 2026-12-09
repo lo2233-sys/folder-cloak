@@ -12,7 +12,7 @@ import platform
 import shutil
 import subprocess
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -28,10 +28,17 @@ IMAGE_EXTENSIONS: frozenset[str] = frozenset(
 
 
 @dataclass(slots=True)
+class OcrWord:
+    text: str
+    box: tuple[int, int, int, int]
+
+
+@dataclass(slots=True)
 class OcrLine:
     text: str
     # Pixel bounding box (x0, y0, x1, y1) with top-left origin
     box: tuple[int, int, int, int]
+    words: list[OcrWord] = field(default_factory=list)
 
 
 _MACOS_VISION_JXA = r"""
@@ -113,12 +120,20 @@ $lines = @()
 foreach ($line in $ocrRes.Lines) {
     $minX = [double]::MaxValue; $minY = [double]::MaxValue
     $maxX = 0.0; $maxY = 0.0
+    $words = @()
     foreach ($w in $line.Words) {
         $r = $w.BoundingRect
         if ($r.X -lt $minX) { $minX = $r.X }
         if ($r.Y -lt $minY) { $minY = $r.Y }
         if (($r.X + $r.Width) -gt $maxX) { $maxX = $r.X + $r.Width }
         if (($r.Y + $r.Height) -gt $maxY) { $maxY = $r.Y + $r.Height }
+        $words += [PSCustomObject]@{
+            text = $w.Text
+            x0 = [int][Math]::Floor($r.X)
+            y0 = [int][Math]::Floor($r.Y)
+            x1 = [int][Math]::Ceiling($r.X + $r.Width)
+            y1 = [int][Math]::Ceiling($r.Y + $r.Height)
+        }
     }
     if ($maxX -gt $minX -and $maxY -gt $minY) {
         $lines += [PSCustomObject]@{
@@ -127,10 +142,11 @@ foreach ($line in $ocrRes.Lines) {
             y0 = [int][Math]::Floor($minY)
             x1 = [int][Math]::Ceiling($maxX)
             y1 = [int][Math]::Ceiling($maxY)
+            words = $words
         }
     }
 }
-$lines | ConvertTo-Json -Compress | Set-Content -Path $OutJsonPath -Encoding UTF8
+$lines | ConvertTo-Json -Depth 4 -Compress | Set-Content -Path $OutJsonPath -Encoding UTF8
 """
 
 
@@ -216,6 +232,22 @@ def _ocr_windows_winrt(file_path: Path) -> list[OcrLine] | None:
             text = str(item.get("text", "")).strip()
             if not text:
                 continue
+            raw_words = item.get("words") or []
+            if isinstance(raw_words, dict):
+                raw_words = [raw_words]
+            words = [
+                OcrWord(
+                    text=str(w.get("text", "")),
+                    box=(
+                        int(w["x0"]),
+                        int(w["y0"]),
+                        int(w["x1"]),
+                        int(w["y1"]),
+                    ),
+                )
+                for w in raw_words
+                if str(w.get("text", "")).strip()
+            ]
             lines.append(
                 OcrLine(
                     text=text,
@@ -225,6 +257,7 @@ def _ocr_windows_winrt(file_path: Path) -> list[OcrLine] | None:
                         int(item["x1"]),
                         int(item["y1"]),
                     ),
+                    words=words,
                 )
             )
         return lines
@@ -240,33 +273,84 @@ def recognize_image_text(file_path: Path, width: int, height: int) -> list[OcrLi
     return None
 
 
-def _char_weight(ch: str) -> float:
-    return 2.0 if ord(ch) > 127 else 1.0
+def extract_image_ocr_text(file_path: Path) -> list[str] | None:
+    """Extract all OCR text lines across all frames of an image for auto-privacy detection.
+
+    Returns None if OCR backend is unavailable.
+    """
+    chunks: list[str] = []
+    with Image.open(file_path) as im:
+        n_frames = max(1, int(getattr(im, "n_frames", 1)))
+        if n_frames == 1:
+            lines = recognize_image_text(file_path, im.width, im.height)
+            if lines is None:
+                return None
+            return [line.text for line in lines if line.text]
+
+        with tempfile.TemporaryDirectory(prefix="fc_ocr_frames_") as tmp_dir:
+            for idx in range(n_frames):
+                im.seek(idx)
+                frame_path = Path(tmp_dir) / f"frame_{idx}.png"
+                im.convert("RGB").save(str(frame_path), format="PNG")
+                lines = recognize_image_text(frame_path, im.width, im.height)
+                if lines is None:
+                    return None
+                chunks.extend(line.text for line in lines if line.text)
+    return chunks
 
 
-def _sub_box_for_span(
-    text: str,
-    line_box: tuple[int, int, int, int],
+def _redaction_box_for_match(
+    line: OcrLine,
     start: int,
     end: int,
     img_w: int,
     img_h: int,
 ) -> tuple[int, int, int, int]:
-    """Estimate exact pixel sub-box for a matched substring inside an OCR line."""
-    x0, y0, x1, y1 = line_box
-    total_w = sum(_char_weight(c) for c in text) or 1.0
-    prefix_w = sum(_char_weight(c) for c in text[:start])
-    match_w = sum(_char_weight(c) for c in text[start:end])
+    """Compute a safe pixel redaction box for a matched span inside an OCR line.
 
-    line_px = max(1, x1 - x0)
-    pad_x = max(3, int((y1 - y0) * 0.12))
-    pad_y = max(2, int((y1 - y0) * 0.10))
+    - If accurate per-word bounding boxes are available from OCR, use the exact union
+      of the overlapping word boxes (with generous padding).
+    - Otherwise (line-level box only), NEVER guess proportional-font sub-widths via
+      character-count ratios (which can leave glyphs exposed!); conservatively redact
+      the full line bounding box so zero sensitive pixels can leak.
+    """
+    x0, y0, x1, y1 = line.box
+    pad_x = max(4, int((y1 - y0) * 0.14))
+    pad_y = max(3, int((y1 - y0) * 0.12))
 
-    sx0 = max(0, int(x0 + (prefix_w / total_w) * line_px) - pad_x)
-    sx1 = min(img_w, int(x0 + ((prefix_w + match_w) / total_w) * line_px) + pad_x)
-    sy0 = max(0, y0 - pad_y)
-    sy1 = min(img_h, y1 + pad_y)
-    return (sx0, sy0, sx1, sy1)
+    if line.words:
+        # Map each word to its character span inside line.text
+        cursor = 0
+        matched_boxes: list[tuple[int, int, int, int]] = []
+        for w in line.words:
+            pos = line.text.find(w.text, cursor)
+            if pos == -1:
+                matched_boxes = []
+                break
+            w_end = pos + len(w.text)
+            cursor = w_end
+            if w_end > start and pos < end:
+                matched_boxes.append(w.box)
+
+        if matched_boxes:
+            ux0 = min(b[0] for b in matched_boxes)
+            uy0 = min(b[1] for b in matched_boxes)
+            ux1 = max(b[2] for b in matched_boxes)
+            uy1 = max(b[3] for b in matched_boxes)
+            return (
+                max(0, ux0 - pad_x),
+                max(0, uy0 - pad_y),
+                min(img_w, ux1 + pad_x),
+                min(img_h, uy1 + pad_y),
+            )
+
+    # Conservative full-line redaction when word-level coordinates are unavailable
+    return (
+        max(0, x0 - pad_x),
+        max(0, y0 - pad_y),
+        min(img_w, x1 + pad_x),
+        min(img_h, y1 + pad_y),
+    )
 
 
 def _load_cjk_font(size: int) -> Any:
@@ -287,6 +371,39 @@ def _load_cjk_font(size: int) -> Any:
     return ImageFont.load_default()
 
 
+def _draw_redactions(
+    img: Image.Image,
+    redactions: list[tuple[tuple[int, int, int, int], str]],
+) -> Image.Image:
+    working = img.convert("RGBA")
+    draw = ImageDraw.Draw(working)
+    for (sx0, sy0, sx1, sy1), rep_text in redactions:
+        box_h = max(12, sy1 - sy0)
+        box_w = max(12, sx1 - sx0)
+        draw.rounded_rectangle(
+            [sx0, sy0, sx1, sy1],
+            radius=max(2, min(6, box_h // 5)),
+            fill=(17, 24, 39, 255),
+        )
+        font_size = max(10, int(box_h * 0.68))
+        font = _load_cjk_font(font_size)
+        while font_size > 10:
+            bbox = draw.textbbox((0, 0), rep_text, font=font)
+            tw = bbox[2] - bbox[0]
+            if tw <= box_w - 6:
+                break
+            font_size = max(10, font_size - 2)
+            font = _load_cjk_font(font_size)
+
+        bbox = draw.textbbox((0, 0), rep_text, font=font)
+        tw = bbox[2] - bbox[0]
+        th = bbox[3] - bbox[1]
+        tx = sx0 + max(2, (box_w - tw) // 2)
+        ty = sy0 + max(1, (box_h - th) // 2) - bbox[1]
+        draw.text((tx, ty), rep_text, fill=(255, 255, 255, 255), font=font)
+    return working
+
+
 def process_image(
     file_path: Path,
     engine: ReplacementEngine,
@@ -296,81 +413,117 @@ def process_image(
     result = HandlerResult()
 
     with Image.open(file_path) as im:
-        width, height = im.size
+        n_frames = max(1, int(getattr(im, "n_frames", 1)))
         has_exif = bool(im.info.get("exif"))
+        ext = file_path.suffix.lower()
 
-        redactions: list[tuple[tuple[int, int, int, int], str]] = []
-        if options.replace_content and engine.has_rules:
-            ocr_lines = recognize_image_text(file_path, width, height)
-            if ocr_lines is None:
-                result.warnings.append(
-                    {
-                        "code": "image_ocr_unavailable",
-                        "message": "当前系统未检测到可用的原生离线 OCR 引擎，已跳过图片正文识别（仅处理文件名）",
-                    }
-                )
-            else:
-                for line in ocr_lines:
-                    matches = engine.find_matches(line.text)
-                    for m in matches:
-                        result.hits[m.rule_find] = result.hits.get(m.rule_find, 0) + 1
-                        sub_box = _sub_box_for_span(
-                            line.text, line.box, m.start, m.end, width, height
+        if n_frames == 1:
+            width, height = im.size
+            redactions: list[tuple[tuple[int, int, int, int], str]] = []
+            if options.replace_content and engine.has_rules:
+                ocr_lines = recognize_image_text(file_path, width, height)
+                if ocr_lines is None:
+                    result.warnings.append(
+                        {
+                            "code": "image_ocr_unavailable",
+                            "message": "当前系统未检测到可用的原生离线 OCR 引擎，已跳过图片正文识别（仅处理文件名）",
+                        }
+                    )
+                else:
+                    for line in ocr_lines:
+                        matches = engine.find_matches(line.text)
+                        for m in matches:
+                            result.hits[m.rule_find] = result.hits.get(m.rule_find, 0) + 1
+                            box = _redaction_box_for_match(
+                                line, m.start, m.end, width, height
+                            )
+                            redactions.append((box, m.replacement or "***"))
+
+            if dry_run:
+                return result
+
+            needs_save = False
+            working = _draw_redactions(im, redactions) if redactions else im.copy()
+            if redactions:
+                result.modified = True
+                needs_save = True
+
+            if options.clear_metadata and has_exif:
+                result.metadata_cleared = True
+                needs_save = True
+
+            if needs_save:
+                out_img = working
+                if ext in {".jpg", ".jpeg", ".bmp"} and out_img.mode == "RGBA":
+                    out_img = out_img.convert("RGB")
+                save_kwargs: dict[str, Any] = {}
+                if ext in {".jpg", ".jpeg"}:
+                    save_kwargs["quality"] = 95
+                out_img.save(str(file_path), **save_kwargs)
+            return result
+
+        # Multi-page image (e.g. multi-page TIFF): process & preserve EVERY frame!
+        processed_frames: list[Image.Image] = []
+        any_frame_modified = False
+        ocr_warned = False
+
+        with tempfile.TemporaryDirectory(prefix="fc_tiff_") as tmp_dir:
+            for frame_idx in range(n_frames):
+                im.seek(frame_idx)
+                frame_copy = im.copy()
+                fw, fh = frame_copy.size
+                frame_redactions: list[tuple[tuple[int, int, int, int], str]] = []
+
+                if options.replace_content and engine.has_rules:
+                    tmp_frame = Path(tmp_dir) / f"page_{frame_idx}.png"
+                    frame_copy.convert("RGB").save(str(tmp_frame), format="PNG")
+                    ocr_lines = recognize_image_text(tmp_frame, fw, fh)
+                    if ocr_lines is None:
+                        if not ocr_warned:
+                            result.warnings.append(
+                                {
+                                    "code": "image_ocr_unavailable",
+                                    "message": "当前系统未检测到可用的原生离线 OCR 引擎，已跳过图片正文识别（仅处理文件名）",
+                                }
+                            )
+                            ocr_warned = True
+                    else:
+                        for line in ocr_lines:
+                            matches = engine.find_matches(line.text)
+                            for m in matches:
+                                result.hits[m.rule_find] = (
+                                    result.hits.get(m.rule_find, 0) + 1
+                                )
+                                box = _redaction_box_for_match(
+                                    line, m.start, m.end, fw, fh
+                                )
+                                frame_redactions.append((box, m.replacement or "***"))
+
+                if not dry_run:
+                    if frame_redactions:
+                        frame_out = _draw_redactions(frame_copy, frame_redactions).convert(
+                            "RGB"
                         )
-                        redactions.append((sub_box, m.replacement or "***"))
+                        any_frame_modified = True
+                    else:
+                        frame_out = frame_copy.convert("RGB")
+                    processed_frames.append(frame_out)
 
         if dry_run:
             return result
 
-        needs_save = False
-        working = im.convert("RGBA") if redactions else im.copy()
-
-        if redactions:
-            draw = ImageDraw.Draw(working)
-            for (sx0, sy0, sx1, sy1), rep_text in redactions:
-                box_h = max(12, sy1 - sy0)
-                box_w = max(12, sx1 - sx0)
-                # Solid dark mask covering the sensitive word
-                draw.rounded_rectangle(
-                    [sx0, sy0, sx1, sy1],
-                    radius=max(2, min(6, box_h // 5)),
-                    fill=(17, 24, 39, 255),
-                )
-                # Render replacement text centered inside the masked box
-                font_size = max(10, int(box_h * 0.68))
-                font = _load_cjk_font(font_size)
-                # Shrink font if replacement text is wider than box
-                while font_size > 10:
-                    bbox = draw.textbbox((0, 0), rep_text, font=font)
-                    tw = bbox[2] - bbox[0]
-                    if tw <= box_w - 6:
-                        break
-                    font_size = max(10, font_size - 2)
-                    font = _load_cjk_font(font_size)
-
-                bbox = draw.textbbox((0, 0), rep_text, font=font)
-                tw = bbox[2] - bbox[0]
-                th = bbox[3] - bbox[1]
-                tx = sx0 + max(2, (box_w - tw) // 2)
-                ty = sy0 + max(1, (box_h - th) // 2) - bbox[1]
-                draw.text((tx, ty), rep_text, fill=(255, 255, 255, 255), font=font)
-
+        needs_save = any_frame_modified
+        if any_frame_modified:
             result.modified = True
-            needs_save = True
-
         if options.clear_metadata and has_exif:
             result.metadata_cleared = True
             needs_save = True
 
-        if needs_save:
-            ext = file_path.suffix.lower()
-            out_img = working
-            if ext in {".jpg", ".jpeg", ".bmp"} and out_img.mode == "RGBA":
-                out_img = out_img.convert("RGB")
-            # Saving without passing exif= strips camera/GPS metadata cleanly
-            save_kwargs: dict[str, Any] = {}
-            if ext in {".jpg", ".jpeg"}:
-                save_kwargs["quality"] = 95
-            out_img.save(str(file_path), **save_kwargs)
+        if needs_save and processed_frames:
+            processed_frames[0].save(
+                str(file_path),
+                save_all=True,
+                append_images=processed_frames[1:],
+            )
 
     return result

@@ -28,7 +28,7 @@ def clear_docx_metadata(doc: Any) -> bool:
 
 
 def clear_xlsx_metadata(wb: Any) -> bool:
-    """Clear workbook metadata properties on an openpyxl Workbook."""
+    """Clear core & custom metadata properties on an openpyxl Workbook."""
     props = wb.properties
     changed = False
     for attr in (
@@ -45,6 +45,14 @@ def clear_xlsx_metadata(wb: Any) -> bool:
     ):
         if getattr(props, attr, None):
             setattr(props, attr, "")
+            changed = True
+
+    # Also clear custom document properties (docProps/custom.xml, e.g. Company=SECRET)
+    custom_props = getattr(wb, "custom_doc_props", None)
+    if custom_props is not None:
+        prop_list = getattr(custom_props, "props", None)
+        if prop_list:
+            prop_list.clear()
             changed = True
     return changed
 

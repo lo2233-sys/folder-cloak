@@ -1,6 +1,6 @@
 [package]
 name = "folder-cloak"
-version = "0.5.2"
+version = "0.5.3"
 description = "Offline document and folder batch desensitization desktop app"
 authors = ["Folder Cloak"]
 edition = "2021"

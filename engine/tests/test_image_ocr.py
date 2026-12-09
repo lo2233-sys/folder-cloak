@@ -132,3 +132,90 @@ def test_image_cli_copy_preserves_original_and_renames(tmp_path: Path) -> None:
     )
     assert rc == 0, f"restore failed: {stderr}"
     assert (restored_dir / "星辰科技_发票.png").exists()
+
+
+def test_f03_image_proportional_font_redaction_and_word_boxes(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """F03: Line-only OCR redacts conservatively across full line so zero pixels leak."""
+    img_path = tmp_path / "proportional.png"
+    im = Image.new("RGB", (600, 120), (255, 255, 255))
+    draw = ImageDraw.Draw(im)
+    font = _load_cjk_font(36)
+    draw.text((30, 35), "Client: TOKEN_ALPHA", fill=(0, 0, 0), font=font)
+    im.save(str(img_path))
+
+    monkeypatch.setattr(
+        image_handler,
+        "recognize_image_text",
+        lambda _p, _w, _h: [
+            OcrLine(text="Client: TOKEN_ALPHA", box=(30, 35, 480, 80)),
+        ],
+    )
+    engine = ReplacementEngine([ReplacementRule(find="TOKEN_ALPHA", replace="MASKED")])
+    opts = TaskOptions(replace_content=True, clear_metadata=True)
+
+    res = process_image(img_path, engine, opts, dry_run=False)
+    assert res.modified is True
+    with Image.open(img_path) as out_im:
+        rgb = out_im.convert("RGB")
+        assert rgb.getpixel((170, 55)) != (255, 255, 255)
+        assert rgb.getpixel((60, 55)) != (255, 255, 255)
+
+
+def test_f15_image_auto_privacy_detection_in_scan(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """F15: Auto-detect scan must extract OCR text from images and surface privacy entities."""
+    from engine.protocol import TaskConfig
+    from engine.scanner import scan_directory
+
+    src_dir = tmp_path / "img_privacy"
+    src_dir.mkdir()
+    img_path = src_dir / "receipt.png"
+    Image.new("RGB", (400, 120), (255, 255, 255)).save(str(img_path))
+
+    monkeypatch.setattr(
+        image_handler,
+        "recognize_image_text",
+        lambda _p, _w, _h: [
+            OcrLine(text="Contact: 13812345678 / alice@example.com", box=(10, 10, 380, 60))
+        ],
+    )
+
+    cfg = TaskConfig(
+        source_dir=src_dir,
+        output_dir=tmp_path / "img_privacy_out",
+        rules=[],
+        options=TaskOptions(auto_detect=True),
+    )
+    res = scan_directory(cfg)
+    detected_vals = {e["value"] for e in res["detected_entities"]}
+    assert "13812345678" in detected_vals
+    assert "alice@example.com" in detected_vals
+
+
+def test_f18_multipage_tiff_preserves_all_frames(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """F18: Multi-frame TIFF redaction must preserve all pages."""
+    tiff_path = tmp_path / "multipage.tiff"
+    f1 = Image.new("RGB", (300, 100), (255, 255, 255))
+    f2 = Image.new("RGB", (300, 100), (240, 240, 240))
+    f3 = Image.new("RGB", (300, 100), (220, 220, 220))
+    f1.save(str(tiff_path), save_all=True, append_images=[f2, f3])
+
+    monkeypatch.setattr(
+        image_handler,
+        "recognize_image_text",
+        lambda _p, _w, _h: [OcrLine(text="CONFIDENTIAL_ITEM", box=(10, 20, 260, 60))],
+    )
+
+    engine = ReplacementEngine([ReplacementRule(find="CONFIDENTIAL_ITEM", replace="MASK")])
+    opts = TaskOptions(replace_content=True, clear_metadata=True)
+    res = process_image(tiff_path, engine, opts, dry_run=False)
+    assert res.modified is True
+
+    with Image.open(tiff_path) as out_im:
+        assert getattr(out_im, "n_frames", 1) == 3
+

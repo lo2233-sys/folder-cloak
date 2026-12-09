@@ -1,4 +1,4 @@
-"""PDF (.pdf) handler using PyMuPDF physical redaction and scanned-page detection."""
+"""PDF (.pdf) handler using PyMuPDF physical text & image-pixel redaction and scanned-page detection."""
 
 from __future__ import annotations
 
@@ -66,6 +66,57 @@ def _add_safe_redaction(
         )
 
 
+def _normalize_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _filter_case_sensitive_rects(
+    page: pymupdf.Page,
+    rects: list[pymupdf.Rect],
+    needle: str,
+) -> list[pymupdf.Rect]:
+    """Filter PyMuPDF search_for rects with case-sensitive verification,
+    properly handling multi-line wrapped phrases split across consecutive rects.
+    """
+    if not rects:
+        return []
+    needle_norm = _normalize_ws(needle)
+    snippets = [_normalize_ws(page.get_text("text", clip=r) or "") for r in rects]
+
+    matched_indices: set[int] = set()
+    n = len(rects)
+    i = 0
+    while i < n:
+        if needle in snippets[i] or (needle_norm and needle_norm in snippets[i]):
+            matched_indices.add(i)
+            i += 1
+            continue
+
+        # Try combining consecutive rects (wrapped phrase across 2..6 lines)
+        found_span = False
+        combined = snippets[i]
+        for j in range(i + 1, min(n, i + 6)):
+            combined_space = _normalize_ws(combined + " " + snippets[j])
+            combined_tight = combined + snippets[j]
+            if (
+                needle in combined_space
+                or (needle_norm and needle_norm in combined_space)
+                or needle in combined_tight
+            ):
+                for k in range(i, j + 1):
+                    matched_indices.add(k)
+                i = j + 1
+                found_span = True
+                break
+            combined = combined_space
+            if len(combined) > len(needle_norm) + 40:
+                break
+        if not found_span:
+            i += 1
+
+    return [rects[idx] for idx in sorted(matched_indices)]
+
+
 def process_pdf(
     file_path: Path,
     engine: ReplacementEngine,
@@ -103,21 +154,26 @@ def process_pdf(
                 if not rects:
                     continue
 
-                matched_rects: list[pymupdf.Rect] = []
-                for r in rects:
-                    # Skip sub-rects already claimed by a longer, higher-priority rule
-                    if any(
+                # Filter out sub-rects already claimed by a longer, higher-priority rule
+                unclaimed: list[pymupdf.Rect] = [
+                    r
+                    for r in rects
+                    if not any(
                         r.intersects(c)
                         and r.get_area() > 0
                         and (r & c).get_area() / r.get_area() > 0.5
                         for c in claimed_rects
-                    ):
-                        continue
-                    if rule.case_sensitive:
-                        snippet = page.get_text("text", clip=r)
-                        if rule.find not in snippet:
-                            continue
-                    matched_rects.append(r)
+                    )
+                ]
+                if not unclaimed:
+                    continue
+
+                if rule.case_sensitive:
+                    matched_rects = _filter_case_sensitive_rects(
+                        page, unclaimed, rule.find
+                    )
+                else:
+                    matched_rects = unclaimed
 
                 if not matched_rects:
                     continue
@@ -138,8 +194,9 @@ def process_pdf(
                     page_has_annot = True
 
             if page_has_annot and not dry_run:
-                # Physically erase underlying text characters while preserving unrelated images.
-                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_NONE)
+                # Physically erase underlying text characters AND overlapping raster image pixels
+                # so OCR-layered scanned PDFs cannot leak the original image bytes!
+                page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS)
                 any_redacted = True
 
         result.modified = any_redacted
@@ -153,7 +210,7 @@ def process_pdf(
 
             if result.modified or result.metadata_cleared:
                 # Save to a temporary file in the same directory and atomically replace,
-                # using garbage=4 & clean=True so redacted text objects are purged completely.
+                # using garbage=4 & clean=True so redacted text/image objects are purged completely.
                 fd, tmp_name = tempfile.mkstemp(
                     suffix=".pdf", dir=str(file_path.parent)
                 )

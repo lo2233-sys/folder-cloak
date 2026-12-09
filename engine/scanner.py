@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from engine.handlers import SUPPORTED_EXTENSIONS, process_document
+from engine.handlers.image_handler import IMAGE_EXTENSIONS, extract_image_ocr_text
 from engine.handlers.text_handler import TEXT_EXTENSIONS, _read_text_with_encoding
 from engine.privacy_detector import PrivacyDetector
 from engine.protocol import (
@@ -20,6 +21,11 @@ from engine.rules import ReplacementEngine, merge_counts
 from engine.table_profiler import profile_workbook
 
 CLOAK_MAP_FILENAME = "cloak_map.json"
+
+
+def is_cloak_map_file(filename: str) -> bool:
+    """Return True for both legacy `cloak_map.json` and sibling `*_cloak_map.json`."""
+    return filename == CLOAK_MAP_FILENAME or filename.endswith(f"_{CLOAK_MAP_FILENAME}")
 
 
 def _rel_posix(path: Path, root: Path) -> str:
@@ -63,10 +69,13 @@ def _preview_name(
     return engine.replace_text(name)
 
 
-def _extract_document_text_for_auto_detect(file_path: Path) -> list[str]:
-    """Extract plain-text chunks from freeform documents for offline privacy detection."""
+def _extract_document_text_for_auto_detect(
+    file_path: Path,
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Extract plain-text chunks from freeform documents & images for offline privacy detection."""
     ext = file_path.suffix.lower()
     chunks: list[str] = []
+    warnings: list[dict[str, Any]] = []
     try:
         if ext in TEXT_EXTENSIONS:
             content, _ = _read_text_with_encoding(file_path)
@@ -78,9 +87,14 @@ def _extract_document_text_for_auto_detect(file_path: Path) -> list[str]:
             for p in doc.paragraphs:
                 if p.text:
                     chunks.append(p.text)
+            seen_cells: set[Any] = set()
             for table in doc.tables:
                 for row in table.rows:
                     for cell in row.cells:
+                        tc = cell._tc
+                        if tc in seen_cells:
+                            continue
+                        seen_cells.add(tc)
                         if cell.text:
                             chunks.append(cell.text)
             for sec in doc.sections:
@@ -116,9 +130,20 @@ def _extract_document_text_for_auto_detect(file_path: Path) -> list[str]:
                         chunks.append(txt)
             finally:
                 doc.close()
+        elif ext in IMAGE_EXTENSIONS:
+            ocr_chunks = extract_image_ocr_text(file_path)
+            if ocr_chunks is None:
+                warnings.append(
+                    {
+                        "code": "image_ocr_unavailable",
+                        "message": "当前系统未检测到可用的原生离线 OCR 引擎，已跳过图片自动隐私识别",
+                    }
+                )
+            else:
+                chunks.extend(ocr_chunks)
     except Exception:
         pass
-    return chunks
+    return chunks, warnings
 
 
 def scan_directory(config: TaskConfig) -> dict[str, Any]:
@@ -139,21 +164,53 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
 
     files: list[Path] = []
     dirs: list[Path] = []
+    warnings_summary: list[dict[str, Any]] = []
 
-    for dirpath, dirnames, filenames in os.walk(source_dir, topdown=True):
+    for dirpath, dirnames, filenames in os.walk(source_dir, topdown=True, followlinks=False):
         dirnames.sort()
         filenames.sort()
         base = Path(dirpath)
+
+        # Skip symlinked directories so scan & apply have identical scope
+        kept_dirnames: list[str] = []
         for d in dirnames:
             d_path = base / d
             rel = _rel_posix(d_path, source_dir)
+            if d_path.is_symlink():
+                warn = {
+                    "code": "symlink_skipped",
+                    "message": "检测到目录符号链接，为防止带出源目录外文件，已跳过（复制时也将跳过）",
+                    "path": rel,
+                }
+                warnings_summary.append(warn)
+                emit_warning(code="symlink_skipped", message=warn["message"], path=rel)
+                continue
+            kept_dirnames.append(d)
             if not _is_excluded(rel, config.exclude_paths):
                 dirs.append(d_path)
+        dirnames[:] = kept_dirnames
+
         for f in filenames:
-            if f == CLOAK_MAP_FILENAME:
-                continue
             f_path = base / f
             rel = _rel_posix(f_path, source_dir)
+            if f_path.is_symlink():
+                warn = {
+                    "code": "symlink_skipped",
+                    "message": "检测到文件符号链接，为防止带出源目录外文件，已跳过（复制时也将跳过）",
+                    "path": rel,
+                }
+                warnings_summary.append(warn)
+                emit_warning(code="symlink_skipped", message=warn["message"], path=rel)
+                continue
+            if is_cloak_map_file(f):
+                warn = {
+                    "code": "historical_map_excluded",
+                    "message": "检测到历史映射文件（含原始路径与敏感词对照），执行脱敏时将自动隔离，不会复制到外发目录",
+                    "path": rel,
+                }
+                warnings_summary.append(warn)
+                emit_warning(code="historical_map_excluded", message=warn["message"], path=rel)
+                continue
             if not _is_excluded(rel, config.exclude_paths):
                 files.append(f_path)
 
@@ -163,7 +220,6 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
     dir_previews: list[dict[str, Any]] = []
     file_previews: list[dict[str, Any]] = []
     total_rule_hits: dict[str, int] = {}
-    warnings_summary: list[dict[str, Any]] = []
 
     table_columns: list[dict[str, Any]] = []
     # (entity_type, value) -> {entity_type, value, suggested_mask, country, count, files: set}
@@ -217,7 +273,7 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
                 }
                 file_warnings.append(warn)
 
-        # Auto-detect privacy: fast column profiling for Excel; deduplicated entities for docs
+        # Auto-detect privacy: fast column profiling for Excel; deduplicated entities for docs & images
         if detector is not None and config.options.replace_content:
             if ext in {".xlsx", ".xlsm"}:
                 try:
@@ -225,6 +281,7 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
                         f_path,
                         rel,
                         enabled_types=set(config.options.auto_detect_types),
+                        whitelist=config.options.whitelist,
                     )
                     for cp in col_profiles:
                         table_columns.append(cp.to_dict())
@@ -247,7 +304,12 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
                 except Exception:
                     pass
             elif ext in SUPPORTED_EXTENSIONS:
-                for chunk in _extract_document_text_for_auto_detect(f_path):
+                chunks, extract_warns = _extract_document_text_for_auto_detect(f_path)
+                existing_codes = {w.get("code") for w in file_warnings}
+                for ew in extract_warns:
+                    if ew.get("code") not in existing_codes:
+                        file_warnings.append(ew)
+                for chunk in chunks:
                     for ent in detector.extract(chunk):
                         key = (ent.entity_type, ent.value)
                         item = entity_agg.get(key)

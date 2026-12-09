@@ -6,6 +6,10 @@ Conversion cascade (100% offline, only ever executed on copied files in output_d
   3. Windows Office / WPS Office COM automation via PowerShell:
      - Microsoft Office: Word.Application / Excel.Application / PowerPoint.Application
      - WPS Office:       KWPS.Application / KET.Application / KWPP.Application
+
+Safety: Always converts into an isolated temporary directory first, then assigns a
+guaranteed non-colliding filename in `src_path.parent` so an existing modern document
+with the same stem (e.g. Contract.docx alongside Contract.doc) is NEVER overwritten.
 """
 
 from __future__ import annotations
@@ -44,11 +48,26 @@ def find_libreoffice() -> str | None:
     return None
 
 
+def _pick_non_colliding_target(src_path: Path, target_ext: str) -> tuple[Path, bool]:
+    """Return (target_path, had_collision) in src_path.parent without clobbering existing files."""
+    preferred = src_path.with_suffix(target_ext)
+    if not preferred.exists():
+        return preferred, False
+
+    stem = src_path.stem
+    candidate = src_path.parent / f"{stem}_converted{target_ext}"
+    idx = 2
+    while candidate.exists():
+        candidate = src_path.parent / f"{stem}_converted_{idx}{target_ext}"
+        idx += 1
+    return candidate, True
+
+
 def _convert_via_libreoffice(
-    soffice_bin: str, src_path: Path, target_ext: str
+    soffice_bin: str, src_path: Path, target_ext: str, out_dir: Path
 ) -> Path | None:
     fmt = target_ext.lstrip(".")
-    expected = src_path.with_suffix(target_ext)
+    expected = out_dir / f"{src_path.stem}{target_ext}"
     with tempfile.TemporaryDirectory(prefix="fc_lo_profile_") as profile_dir:
         profile_uri = Path(profile_dir).as_uri()
         cmd = [
@@ -59,7 +78,7 @@ def _convert_via_libreoffice(
             "--convert-to",
             fmt,
             "--outdir",
-            str(src_path.parent),
+            str(out_dir),
             str(src_path),
         ]
         proc = subprocess.run(
@@ -68,38 +87,40 @@ def _convert_via_libreoffice(
             text=True,
             timeout=120,
         )
-        if proc.returncode == 0 and expected.exists():
+        if proc.returncode == 0 and expected.exists() and expected.stat().st_size > 0:
             return expected
     return None
 
 
-def _convert_doc_via_macos_textutil(src_path: Path) -> Path | None:
+def _convert_doc_via_macos_textutil(src_path: Path, out_dir: Path) -> Path | None:
     textutil = shutil.which("textutil") or (
         "/usr/bin/textutil" if Path("/usr/bin/textutil").exists() else None
     )
     if not textutil:
         return None
-    expected = src_path.with_suffix(".docx")
+    expected = out_dir / f"{src_path.stem}.docx"
     proc = subprocess.run(
         [textutil, "-convert", "docx", str(src_path), "-output", str(expected)],
         capture_output=True,
         text=True,
         timeout=60,
     )
-    if proc.returncode == 0 and expected.exists():
+    if proc.returncode == 0 and expected.exists() and expected.stat().st_size > 0:
         return expected
     return None
 
 
-def _convert_via_windows_com(src_path: Path, target_ext: str) -> tuple[Path | None, str]:
-    """Convert via Windows Microsoft Office or WPS Office COM automation."""
+def _convert_via_windows_com(
+    src_path: Path, target_ext: str, out_dir: Path
+) -> tuple[Path | None, str]:
+    """Convert via Windows Microsoft Office or WPS Office COM automation into out_dir."""
     if platform.system().lower() != "windows":
         return None, ""
     powershell = shutil.which("powershell") or shutil.which("pwsh")
     if not powershell:
         return None, ""
 
-    expected = src_path.with_suffix(target_ext)
+    expected = out_dir / f"{src_path.stem}{target_ext}"
     src_escaped = str(src_path.resolve()).replace("'", "''")
     dst_escaped = str(expected.resolve()).replace("'", "''")
 
@@ -125,7 +146,7 @@ def _convert_via_windows_com(src_path: Path, target_ext: str) -> tuple[Path | No
                 text=True,
                 timeout=120,
             )
-            if proc.returncode == 0 and expected.exists():
+            if proc.returncode == 0 and expected.exists() and expected.stat().st_size > 0:
                 return expected, label
 
     elif target_ext == ".xlsx":
@@ -148,7 +169,7 @@ def _convert_via_windows_com(src_path: Path, target_ext: str) -> tuple[Path | No
                 text=True,
                 timeout=120,
             )
-            if proc.returncode == 0 and expected.exists():
+            if proc.returncode == 0 and expected.exists() and expected.stat().st_size > 0:
                 return expected, label
 
     elif target_ext == ".pptx":
@@ -170,7 +191,7 @@ def _convert_via_windows_com(src_path: Path, target_ext: str) -> tuple[Path | No
                 text=True,
                 timeout=120,
             )
-            if proc.returncode == 0 and expected.exists():
+            if proc.returncode == 0 and expected.exists() and expected.stat().st_size > 0:
                 return expected, label
 
     return None, ""
@@ -195,7 +216,8 @@ def has_converter_for(ext: str) -> tuple[bool, str]:
 
 
 def convert_legacy_office_file(src_path: Path) -> tuple[Path | None, str]:
-    """Convert a copied .doc/.xls/.ppt/.wps/.et/.dps file into .docx/.xlsx/.pptx.
+    """Convert a copied .doc/.xls/.ppt/.wps/.et/.dps file into .docx/.xlsx/.pptx
+    via an isolated temporary directory so existing modern files are never overwritten.
 
     Returns (converted_path, backend_name) on success, or (None, "") if no converter succeeded.
     """
@@ -204,41 +226,54 @@ def convert_legacy_office_file(src_path: Path) -> tuple[Path | None, str]:
     if not target_ext:
         return None, ""
 
-    # 1. On Windows, prefer native Office / WPS COM for WPS proprietary formats (.wps/.et/.dps)
-    if platform.system().lower() == "windows" and ext_lower in {".wps", ".et", ".dps"}:
-        try:
-            converted, label = _convert_via_windows_com(src_path, target_ext)
-            if converted is not None:
-                return converted, label
-        except Exception:
-            pass
+    with tempfile.TemporaryDirectory(prefix="fc_conv_") as tmp_dir:
+        out_dir = Path(tmp_dir)
+        tmp_converted: Path | None = None
+        backend_label = ""
 
-    # 2. LibreOffice (highest cross-platform fidelity across .doc/.xls/.ppt)
-    soffice = find_libreoffice()
-    if soffice:
-        try:
-            converted = _convert_via_libreoffice(soffice, src_path, target_ext)
-            if converted is not None:
-                return converted, "LibreOffice"
-        except Exception:
-            pass
+        # 1. On Windows, prefer native Office / WPS COM for WPS proprietary formats (.wps/.et/.dps)
+        if platform.system().lower() == "windows" and ext_lower in {".wps", ".et", ".dps"}:
+            try:
+                tmp_converted, backend_label = _convert_via_windows_com(
+                    src_path, target_ext, out_dir
+                )
+            except Exception:
+                tmp_converted = None
 
-    # 3. macOS built-in textutil for .doc -> .docx
-    if ext_lower == ".doc" and platform.system().lower() == "darwin":
-        try:
-            converted = _convert_doc_via_macos_textutil(src_path)
-            if converted is not None:
-                return converted, "macOS textutil"
-        except Exception:
-            pass
+        # 2. LibreOffice (highest cross-platform fidelity across .doc/.xls/.ppt)
+        if tmp_converted is None:
+            soffice = find_libreoffice()
+            if soffice:
+                try:
+                    tmp_converted = _convert_via_libreoffice(
+                        soffice, src_path, target_ext, out_dir
+                    )
+                    if tmp_converted is not None:
+                        backend_label = "LibreOffice"
+                except Exception:
+                    tmp_converted = None
 
-    # 4. Windows Microsoft Office / WPS Office COM automation
-    if platform.system().lower() == "windows":
-        try:
-            converted, label = _convert_via_windows_com(src_path, target_ext)
-            if converted is not None:
-                return converted, label
-        except Exception:
-            pass
+        # 3. macOS built-in textutil for .doc -> .docx
+        if tmp_converted is None and ext_lower == ".doc" and platform.system().lower() == "darwin":
+            try:
+                tmp_converted = _convert_doc_via_macos_textutil(src_path, out_dir)
+                if tmp_converted is not None:
+                    backend_label = "macOS textutil"
+            except Exception:
+                tmp_converted = None
 
-    return None, ""
+        # 4. Windows Microsoft Office / WPS Office COM automation
+        if tmp_converted is None and platform.system().lower() == "windows":
+            try:
+                tmp_converted, backend_label = _convert_via_windows_com(
+                    src_path, target_ext, out_dir
+                )
+            except Exception:
+                tmp_converted = None
+
+        if tmp_converted is None or not tmp_converted.exists():
+            return None, ""
+
+        final_target, _had_collision = _pick_non_colliding_target(src_path, target_ext)
+        shutil.move(str(tmp_converted), str(final_target))
+        return final_target, backend_label
