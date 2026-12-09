@@ -607,6 +607,171 @@ def test_excel_merged_row1_title_and_metric_headers_extraction(tmp_path: Path) -
         assert generic not in other_vals
 
 
+def test_single_sheet_multiple_subtables_beyond_row_80_and_row_scoped_masking(
+    tmp_path: Path,
+) -> None:
+    """Multiple vertically stacked sub-tables in one sheet (even past row 80) must be detected
+    and masked strictly within their own row_start..row_end ranges."""
+    src_dir = tmp_path / "multi_subtable_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    xlsx_path = src_dir / "多表汇总.xlsx"
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "综合表"
+    # Table 1: rows 1..5 (col C has numeric rainfall values that must NOT be masked)
+    ws.append(["序号", "日期", "监测值"])
+    for idx in range(1, 5):
+        ws.append([idx, f"2025-07-0{idx}", 100 + idx])
+
+    # Padding rows up to row 93, then blank separator at row 94
+    for r in range(6, 94):
+        ws.append([r, f"2025-08-01", 200 + r])
+    ws.append([None, None, None])
+
+    # Table 2 starts at row 95 (well past the old 80-row cutoff!)
+    ws.append(["姓名", "部门", "手机号"])
+    ws.append(["张三丰", "调度部", "13812345678"])
+    ws.append(["李明华", "水文部", "13987654321"])
+    wb.save(str(xlsx_path))
+    wb.close()
+
+    out_dir = tmp_path / "multi_subtable_out"
+    scan_cfg = tmp_path / "multi_scan.json"
+    scan_cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [],
+                "options": {
+                    "auto_detect": True,
+                    "rename_files": False,
+                    "rename_dirs": False,
+                    "replace_content": True,
+                    "clear_metadata": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc, scan_events, stderr = _run_cli("scan", "--config", str(scan_cfg))
+    assert rc == 0, f"scan failed: {stderr}"
+    scan_res = next(e for e in scan_events if e["type"] == "result")["data"]
+    cols = scan_res["table_columns"]
+
+    phone_cols = [c for c in cols if c["header"] == "手机号" and c["entity_type"] == "phone"]
+    assert len(phone_cols) == 1
+    assert phone_cols[0]["col_index"] == 3
+    assert phone_cols[0]["row_start"] == 96
+    assert phone_cols[0]["row_end"] == 97
+
+    # Apply masking ONLY to Table 2's col 3 (rows 96..97)
+    apply_cfg = tmp_path / "multi_apply.json"
+    apply_cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [],
+                "options": {
+                    "auto_detect": False,
+                    "rename_files": False,
+                    "rename_dirs": False,
+                    "replace_content": True,
+                    "clear_metadata": False,
+                },
+                "table_column_strategies": [
+                    {
+                        "path": "多表汇总.xlsx",
+                        "sheet": "综合表",
+                        "col_index": 3,
+                        "row_start": 96,
+                        "row_end": 97,
+                        "entity_type": "phone",
+                        "strategy": "partial_mask",
+                    }
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rc, _apply_events, stderr = _run_cli("apply", "--config", str(apply_cfg))
+    assert rc == 0, f"apply failed: {stderr}"
+
+    out_wb = load_workbook(str(out_dir / "多表汇总.xlsx"), data_only=False)
+    try:
+        out_ws = out_wb["综合表"]
+        # Table 1 col C untouched!
+        assert out_ws["C2"].value == 101
+        assert out_ws["C5"].value == 104
+        # Table 2 col C masked!
+        assert "****" in str(out_ws["C96"].value)
+        assert "****" in str(out_ws["C97"].value)
+    finally:
+        out_wb.close()
+
+
+def test_rare_unlabeled_proper_nouns_extracted_as_opt_in_other(tmp_path: Path) -> None:
+    """Standalone unlabeled proper nouns / codenames (青龙, Hydra, BHT-01) must be extracted
+    into opt-in 'other', excluding common words, and NEVER auto-masked during direct apply."""
+    src_dir = tmp_path / "rare_terms_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    doc = src_dir / "汇报.txt"
+    doc.write_text(
+        "项目代号：青龙 与 Hydra 联合推进，编号 BHT-01。\n"
+        "青龙 负责一期，Hydra 负责二期，BHT-01 已归档。\n"
+        "日期 备注 合计 Total Summary Status\n",
+        encoding="utf-8",
+    )
+
+    out_dir = tmp_path / "rare_terms_out"
+    cfg = tmp_path / "rare_scan.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [],
+                "options": {
+                    "auto_detect": True,
+                    "rename_files": False,
+                    "rename_dirs": False,
+                    "replace_content": True,
+                    "clear_metadata": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc, scan_events, stderr = _run_cli("scan", "--config", str(cfg))
+    assert rc == 0, f"scan failed: {stderr}"
+    scan_res = next(e for e in scan_events if e["type"] == "result")["data"]
+    other_vals = {
+        e["value"] for e in scan_res["detected_entities"] if e["entity_type"] == "other"
+    }
+
+    assert "青龙" in other_vals
+    assert "Hydra" in other_vals
+    assert "BHT-01" in other_vals
+    for common in ("日期", "备注", "合计", "Total", "Summary", "Status"):
+        assert common not in other_vals
+
+    # Direct apply must NOT auto-mask opt-in 'other' rare candidates
+    rc, _apply_events, stderr = _run_cli("apply", "--config", str(cfg))
+    assert rc == 0, f"apply failed: {stderr}"
+    out_text = (out_dir / "汇报.txt").read_text(encoding="utf-8")
+    assert "青龙" in out_text
+    assert "Hydra" in out_text
+    assert "BHT-01" in out_text
+
+
+
 
 
 

@@ -18,7 +18,7 @@ from engine.handlers import (
 )
 from engine.handlers.image_handler import IMAGE_EXTENSIONS, extract_image_ocr_text
 from engine.handlers.text_handler import TEXT_EXTENSIONS, _read_text_with_encoding
-from engine.privacy_detector import PrivacyDetector
+from engine.privacy_detector import PrivacyDetector, extract_rare_term_candidates
 from engine.protocol import (
     TaskConfig,
     emit_progress,
@@ -290,6 +290,8 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
     table_columns: list[dict[str, Any]] = []
     # (entity_type, value) -> {entity_type, value, suggested_mask, country, count, files: set}
     entity_agg: dict[tuple[str, str], dict[str, Any]] = {}
+    # (text, file_rel, is_high_signal_slot) for offline statistical rare-term extraction
+    rare_corpus: list[tuple[str, str, bool]] = []
 
     def _record_entities(text_chunk: str, file_rel: str) -> None:
         if detector is None or not text_chunk:
@@ -318,6 +320,7 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
         )
         if detector is not None and config.options.rename_dirs:
             _record_entities(d_path.name, rel)
+            rare_corpus.append((d_path.name, rel, True))
         if new_name != d_path.name:
             dir_previews.append(
                 {
@@ -341,6 +344,7 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
         )
         if detector is not None and config.options.rename_files:
             _record_entities(f_path.stem, rel)
+            rare_corpus.append((f_path.stem, rel, True))
 
         content_hits: dict[str, int] = {}
         file_warnings: list[dict[str, Any]] = []
@@ -376,6 +380,7 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
                     for cp in col_profiles:
                         table_columns.append(cp.to_dict())
                     for chunk in free_chunks:
+                        rare_corpus.append((chunk, rel, True))
                         for ent in detector.extract(chunk):
                             key = (ent.entity_type, ent.value)
                             item = entity_agg.get(key)
@@ -404,6 +409,7 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
                         if converted_path is not None:
                             conv_ext = converted_path.suffix.lower()
                             legacy_chunks: list[str] = []
+                            legacy_high_signal = False
                             if conv_ext in {".xlsx", ".xlsm"}:
                                 col_profiles, free_chunks = profile_workbook(
                                     converted_path,
@@ -414,11 +420,13 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
                                 for cp in col_profiles:
                                     table_columns.append(cp.to_dict())
                                 legacy_chunks.extend(free_chunks)
+                                legacy_high_signal = True
                             else:
                                 legacy_chunks, _ = _extract_document_text_for_auto_detect(
                                     converted_path
                                 )
                             for chunk in legacy_chunks:
+                                rare_corpus.append((chunk, rel, legacy_high_signal))
                                 for ent in detector.extract(chunk):
                                     key = (ent.entity_type, ent.value)
                                     item = entity_agg.get(key)
@@ -443,6 +451,7 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
                     if ew.get("code") not in existing_codes:
                         file_warnings.append(ew)
                 for chunk in chunks:
+                    rare_corpus.append((chunk, rel, False))
                     for ent in detector.extract(chunk):
                         key = (ent.entity_type, ent.value)
                         item = entity_agg.get(key)
@@ -506,6 +515,19 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
             key=lambda x: (x["entity_type"], -x["count"], x["value"]),
         )
     ]
+
+    if (
+        detector is not None
+        and "other" in config.options.auto_detect_types
+        and rare_corpus
+    ):
+        existing_vals = {item["value"] for item in detected_entities}
+        rare_cands = extract_rare_term_candidates(
+            rare_corpus,
+            existing_vals,
+            whitelist=config.options.whitelist,
+        )
+        detected_entities.extend(rare_cands)
 
     return {
         "source_dir": str(source_dir),

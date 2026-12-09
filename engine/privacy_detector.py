@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date
-from typing import Iterable
+from typing import Any, Iterable
 
 ALL_ENTITY_TYPES: tuple[str, ...] = (
     "id_number",
@@ -656,3 +656,209 @@ class PrivacyDetector:
                     _add("other", kr_m, "KR")
 
         return found
+
+
+# ---------------------------------------------------------------------------
+# Statistical Rare / High-Frequency Candidate Proper Noun Extractor (Opt-In)
+# ---------------------------------------------------------------------------
+
+_RE_TOKEN_SPLIT = re.compile(
+    r"[\s,，。、；;：:！!？?（）()\[\]【】《》<>\"'“”‘’/\\|—–·\t\r\n]+"
+)
+_RE_CN_RARE_CAND = re.compile(r"^[\u4e00-\u9fa5]{2,4}$")
+_RE_CN_HAS_KNOWN_SUFFIX = re.compile(rf"(?:{_CN_METRIC_SUFFIXES}|{_CN_OTHER_SUFFIXES})$")
+_RE_EN_TITLE_CAND = re.compile(r"^(?:[A-Z][a-z]{2,16}|[A-Z][a-z]+[A-Z][A-Za-z0-9]+)$")
+_RE_CODE_CAND = re.compile(r"^(?:[A-Z]{2,5}[-_]?\d{1,4}|[A-Za-z]\d{1,3})$")
+_RE_JP_KATA_CAND = re.compile(r"^[\u30a0-\u30ffー]{3,10}$")
+
+_CN_FUNC_EDGE_CHARS = frozenset(
+    "的了着过在是有和与及或为于对把被将从由向到至按经以等该本此其各某不未已可能应须请如若即则而但且还也都就只再又更最很太极"
+)
+
+_COMMON_CN_WORDS: frozenset[str] = (
+    _CN_OTHER_STOPWORDS
+    | _CN_OTHER_GENERIC_STEMS
+    | _CN_METRIC_GENERIC_STEMS
+    | frozenset({
+        "日期", "时间", "序号", "编号", "代号", "代码", "名称", "姓名", "性别", "年龄",
+        "学历", "岗位", "职务", "职称", "部门", "单位", "公司", "机构", "地址", "住址",
+        "电话", "手机", "邮箱", "账号", "卡号", "备注", "说明", "描述", "详情", "内容",
+        "摘要", "标题", "主题", "分类", "类别", "类型", "状态", "等级", "级别", "阶段",
+        "数量", "单价", "金额", "费用", "成本", "价格", "税率", "税额", "余额", "总额",
+        "占比", "比例", "比率", "增速", "增幅", "降幅", "增长", "下降", "变化", "差异",
+        "完成", "未完", "进行", "待办", "已办", "正常", "异常", "合格", "不合格", "通过",
+        "驳回", "有效", "无效", "启用", "停用", "开启", "关闭", "成功", "失败", "错误",
+        "警告", "提示", "确认", "审核", "审批", "复核", "提交", "发布", "更新", "创建",
+        "修改", "删除", "新增", "导入", "导出", "上传", "下载", "查询", "统计", "汇总",
+        "分析", "报告", "报表", "台账", "清单", "明细", "记录", "日志", "档案", "资料",
+        "文档", "文件", "目录", "附件", "表格", "图表", "图片", "视频", "音频", "链接",
+        "版本", "来源", "去向", "原因", "结果", "结论", "建议", "意见", "方案", "措施",
+        "方法", "步骤", "流程", "规则", "制度", "政策", "法规", "合同", "协议", "订单",
+        "发票", "凭证", "收据", "账单", "付款", "收款", "退款", "结算", "报销", "预算",
+        "决算", "收入", "支出", "盈利", "亏损", "资产", "负债", "权益", "现金", "银行",
+        "客户", "用户", "员工", "人员", "团队", "领导", "经理", "主管", "专员", "助理",
+        "联系人", "负责人", "经办人", "审核人", "审批人", "制表人", "填报人", "汇报人",
+        "雨量", "降雨", "降水", "水位", "流量", "库容", "泄流", "径流", "蒸发", "泥沙",
+        "水质", "水温", "气温", "温度", "湿度", "气压", "风速", "风向", "压力", "浓度",
+        "电压", "电流", "功率", "频率", "电量", "能耗", "负荷", "产量", "销量", "库存",
+        "营收", "利润", "产能", "良率", "效率", "里程", "面积", "体积", "重量", "长度",
+        "宽度", "高度", "深度", "厚度", "速度", "密度", "强度", "精度", "误差", "偏差",
+        "一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月",
+        "周一", "周二", "周三", "周四", "周五", "周六", "周日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日",
+        "上午", "下午", "晚上", "凌晨", "春季", "夏季", "秋季", "冬季", "汛期", "枯水期", "平水期",
+        "工作", "业务", "运营", "维护", "开发", "测试", "部署", "上线", "培训", "会议",
+        "通知", "公告", "纪要", "总结", "计划", "安排", "进度", "周期", "期限", "截止",
+        "开始", "结束", "起止", "范围", "区域", "地点", "位置", "坐标", "经度", "纬度",
+        "高程", "海拔", "单位名称", "项目名称", "工程名称", "站点名称", "指标名称",
+        "数值", "指标", "参数", "系数", "权重", "评分", "得分", "排名", "名次", "序号",
+        "是否", "有无", "其他", "其它", "以上", "以下", "其中", "包括", "不含", "共计",
+        "人员名单", "员工台账", "普通记录", "公开备注", "测试数据", "实测数据", "逐日雨量",
+    })
+)
+
+_COMMON_LATIN_WORDS: frozenset[str] = (
+    _EN_METRIC_GENERIC_STEMS
+    | _ROMANCE_GENERIC_STEMS
+    | frozenset({
+        "date", "time", "name", "note", "notes", "sheet", "table", "page", "report",
+        "summary", "file", "status", "type", "value", "values", "count", "amount",
+        "price", "cost", "rate", "ratio", "level", "index", "order", "item", "items",
+        "list", "group", "class", "code", "number", "title", "header", "footer",
+        "source", "target", "input", "output", "result", "results", "error", "warning",
+        "true", "false", "none", "null", "yes", "no", "open", "closed", "active",
+        "pending", "done", "pass", "fail", "draft", "final", "version", "update",
+        "created", "updated", "author", "owner", "contact", "email", "phone", "address",
+        "company", "client", "customer", "user", "staff", "team", "department", "unit",
+        "project", "station", "site", "point", "plant", "facility", "center", "centre",
+        "office", "branch", "region", "country", "state", "province", "district", "street",
+        "january", "february", "march", "april", "may", "june", "july", "august",
+        "september", "october", "november", "december", "monday", "tuesday", "wednesday",
+        "thursday", "friday", "saturday", "sunday", "quarter", "year", "month", "week", "day",
+        "rainfall", "precipitation", "discharge", "inflow", "outflow", "storage", "flow",
+        "temperature", "pressure", "humidity", "volume", "weight", "length", "width", "height",
+        "fecha", "nombre", "informe", "tabla", "resumen", "estado", "tipo", "valor",
+        "rapport", "tableau", "résumé", "statut", "valeur", "mois", "année", "jour",
+    })
+)
+
+_COMMON_ABBREVS: frozenset[str] = frozenset({
+    "PDF", "DOC", "DOCX", "XLS", "XLSX", "PPT", "PPTX", "CSV", "TXT", "PNG", "JPG",
+    "JPEG", "TIFF", "GIF", "ZIP", "RAR", "HTTP", "HTTPS", "HTML", "JSON", "XML",
+    "UTF", "USD", "CNY", "EUR", "GBP", "JPY", "KRW", "RMB", "ID", "NO", "OK",
+    "AM", "PM", "MM", "CM", "KM", "KG", "KW", "MW", "GW", "KWH", "MWH", "Q1", "Q2",
+    "Q3", "Q4", "FY", "YTD", "MTD", "AVG", "MAX", "MIN", "SUM", "QTY", "SKU", "VAT",
+    "TAX", "CEO", "CFO", "CTO", "HR", "IT", "AI", "API", "URL", "SQL", "GPS", "OCR",
+    "WPS", "SSN", "IBAN", "DNI", "NIE", "NIR", "RRN", "EMP", "SHEET1", "SHEET2",
+})
+
+_COMMON_JP_KATA: frozenset[str] = frozenset({
+    "データ", "リスト", "シート", "ファイル", "レポート", "テスト", "メモ", "チェック",
+    "ステータス", "システム", "プロジェクト", "センター", "サービス", "サンプル", "テーブル",
+    "ページ", "タイトル", "ヘッダー", "フッター", "エラー", "コード", "ナンバー", "グループ",
+})
+
+
+def extract_rare_term_candidates(
+    corpus_items: list[tuple[str, str, bool]],
+    existing_values: set[str],
+    whitelist: Iterable[str] | None = None,
+    max_candidates: int = 40,
+) -> list[dict[str, Any]]:
+    """Statistical offline extractor for unlabeled rare/high-frequency proper-noun candidates.
+
+    Args:
+        corpus_items: list of (text, file_rel, is_high_signal_slot) where
+            is_high_signal_slot is True for filenames, sheet names, and Excel headers.
+        existing_values: values already extracted by Layers 1 & 2 (avoid duplicates/substrings).
+        whitelist: user-configured whitelist terms to ignore.
+        max_candidates: cap on returned candidates to keep the UI review list concise.
+
+    Returns:
+        List of entity dicts with entity_type='other' (opt-in only, unchecked by default).
+    """
+    wl_lower = {w.strip().lower() for w in (whitelist or []) if w and w.strip()}
+    existing_lower = {v.strip().lower() for v in existing_values if v and v.strip()}
+
+    # token -> {count, files: set, high_signal: bool, country: str}
+    stats: dict[str, dict[str, Any]] = {}
+
+    def _record(tok: str, file_rel: str, high_signal: bool, country: str) -> None:
+        tl = tok.lower()
+        if tl in wl_lower or tl in existing_lower:
+            return
+        # Skip if already contained inside an existing entity OR wraps an existing extracted entity
+        if any(
+            (tl in ex and len(ex) > len(tl)) or (ex in tl and len(ex) >= 2)
+            for ex in existing_lower
+        ):
+            return
+        entry = stats.get(tok)
+        if entry is None:
+            stats[tok] = {
+                "count": 1,
+                "files": {file_rel},
+                "high_signal": high_signal,
+                "country": country,
+            }
+        else:
+            entry["count"] += 1
+            entry["files"].add(file_rel)
+            if high_signal:
+                entry["high_signal"] = True
+
+    for text, file_rel, high_signal in corpus_items:
+        if not text:
+            continue
+        for raw_tok in _RE_TOKEN_SPLIT.split(text):
+            tok = raw_tok.strip("_- ")
+            if not tok or len(tok) < 2:
+                continue
+
+            # 1. Pure Chinese 2-4 char standalone token (not common/function word or metric/facility compound)
+            if _RE_CN_RARE_CAND.match(tok):
+                if (
+                    tok not in _COMMON_CN_WORDS
+                    and tok[0] not in _CN_FUNC_EDGE_CHARS
+                    and tok[-1] not in _CN_FUNC_EDGE_CHARS
+                    and not tok.startswith(_CN_OTHER_GENERIC_PREFIXES)
+                    and not _RE_CN_HAS_KNOWN_SUFFIX.search(tok)
+                ):
+                    _record(tok, file_rel, high_signal, "CN")
+                continue
+
+            # 2. Alphanumeric codename (e.g. 'BHT-01', 'Zeta9')
+            if _RE_CODE_CAND.match(tok):
+                if tok.upper() not in _COMMON_ABBREVS and not re.match(r"^Sheet\d+$", tok, re.I):
+                    _record(tok, file_rel, high_signal, "global")
+                continue
+
+            # 3. Title-cased / CamelCase Latin word (e.g. 'Hydra', 'ProjectX', 'Orion')
+            if _RE_EN_TITLE_CAND.match(tok):
+                if tok.lower() not in _COMMON_LATIN_WORDS and tok.upper() not in _COMMON_ABBREVS:
+                    _record(tok, file_rel, high_signal, "global")
+                continue
+
+            # 4. Japanese Katakana proper noun (e.g. 'ハイドラ', 'オリオン')
+            if _RE_JP_KATA_CAND.match(tok):
+                if tok not in _COMMON_JP_KATA:
+                    _record(tok, file_rel, high_signal, "JP")
+
+    # Keep terms that appear >= 2 times across the folder, OR >= 1 time in a high-signal slot
+    # (filename / sheet name / Excel header).
+    qualified: list[dict[str, Any]] = []
+    for tok, info in stats.items():
+        if info["count"] >= 2 or info["high_signal"]:
+            qualified.append(
+                {
+                    "entity_type": "other",
+                    "value": tok,
+                    "suggested_mask": format_partial_mask(tok, "other"),
+                    "country": info["country"],
+                    "count": info["count"],
+                    "file_count": len(info["files"]),
+                }
+            )
+
+    qualified.sort(key=lambda x: (-x["file_count"], -x["count"], x["value"]))
+    return qualified[:max_candidates]
+

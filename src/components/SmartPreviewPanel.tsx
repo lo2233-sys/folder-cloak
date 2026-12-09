@@ -26,7 +26,7 @@ interface SmartPreviewPanelProps {
 }
 
 export function makeColumnKey(col: TableColumnProfile): string {
-  return `${col.path}::${col.sheet}::${col.col_index}`;
+  return `${col.path}::${col.sheet}::${col.col_index}::${col.row_start ?? 2}`;
 }
 
 export function makeEntityKey(ent: DetectedEntityItem): string {
@@ -126,9 +126,13 @@ export function SmartPreviewPanel({
                         {isZh ? "列" : ""}: {col.header}]
                       </span>
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        {isZh
-                          ? `约 ${col.estimated_rows.toLocaleString()} 行`
-                          : `~${col.estimated_rows.toLocaleString()} rows`}
+                        {col.row_start && col.row_end
+                          ? isZh
+                            ? `第 ${col.row_start}–${col.row_end} 行（约 ${col.estimated_rows.toLocaleString()} 行）`
+                            : `Rows ${col.row_start}–${col.row_end} (~${col.estimated_rows.toLocaleString()})`
+                          : isZh
+                            ? `约 ${col.estimated_rows.toLocaleString()} 行`
+                            : `~${col.estimated_rows.toLocaleString()} rows`}
                       </span>
                     </div>
 

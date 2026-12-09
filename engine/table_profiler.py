@@ -123,6 +123,8 @@ class ColumnProfile:
     estimated_rows: int
     detection_source: str  # "header" | "sampling"
     schema_signature: str
+    row_start: int = 2  # 1-based first data row (inclusive)
+    row_end: int | None = None  # 1-based last data row (inclusive)
     default_strategy: str = "partial_mask"
     samples: list[dict[str, str]] = field(default_factory=list)
 
@@ -137,6 +139,8 @@ class ColumnProfile:
             "estimated_rows": self.estimated_rows,
             "detection_source": self.detection_source,
             "schema_signature": self.schema_signature,
+            "row_start": self.row_start,
+            "row_end": self.row_end,
             "default_strategy": self.default_strategy,
             "samples": self.samples,
         }
@@ -203,6 +207,164 @@ def _is_whitelisted_cell(val: str, whitelist_lower: set[str]) -> bool:
     return val.strip().lower() in whitelist_lower
 
 
+def _is_row_empty(row: tuple[Any, ...]) -> bool:
+    for v in row:
+        if v is not None and str(v).strip():
+            return False
+    return True
+
+
+def _count_header_keyword_hits(row: tuple[Any, ...]) -> int:
+    hits = 0
+    for v in row:
+        if isinstance(v, str) and v.strip() and _match_header_type(v) is not None:
+            hits += 1
+    return hits
+
+
+def _flush_subtable_block(
+    *,
+    rel_path: str,
+    sheet_title: str,
+    top_rows: list[tuple[int, tuple[Any, ...]]],
+    block_end_row: int,
+    row_count: int,
+    col_samples_by_row: list[tuple[int, tuple[Any, ...]]],
+    enabled_types: set[str],
+    whitelist: list[str] | None,
+    profiles: list[ColumnProfile],
+    free_text_chunks: list[str],
+) -> None:
+    if not top_rows:
+        return
+
+    # 1. Feed all non-empty string cells from this sub-table's top 5 rows into free_text_chunks
+    for _r_idx, r in top_rows:
+        for cell_val in r:
+            if isinstance(cell_val, str) and cell_val.strip():
+                free_text_chunks.append(cell_val.strip())
+
+    # Combine vertically adjacent short header cells (e.g. Row 2='白鹤滩', Row 3='雨量(mm)')
+    for i in range(min(3, len(top_rows) - 1)):
+        upper = top_rows[i][1]
+        lower = top_rows[i + 1][1]
+        for c_idx in range(min(len(upper), len(lower))):
+            u_val = upper[c_idx]
+            l_val = lower[c_idx]
+            if (
+                isinstance(u_val, str)
+                and isinstance(l_val, str)
+                and u_val.strip()
+                and l_val.strip()
+                and len(u_val.strip()) <= 12
+                and len(l_val.strip()) <= 12
+            ):
+                free_text_chunks.append(f"{u_val.strip()}{l_val.strip()}")
+
+    # 2. Pick the real header row within the first 4 rows of this sub-table
+    header_abs_idx, header_row = top_rows[0]
+    first_non_empty = [v for v in top_rows[0][1] if v is not None and str(v).strip()]
+    for r_idx, r in top_rows[:4]:
+        non_empty = [v for v in r if v is not None and str(v).strip()]
+        if len(non_empty) >= 2:
+            if _count_header_keyword_hits(r) >= 1:
+                header_abs_idx, header_row = r_idx, r
+                break
+            if len(first_non_empty) <= 1 and all(isinstance(v, str) for v in non_empty[:4]):
+                header_abs_idx, header_row = r_idx, r
+                break
+
+    data_row_start = header_abs_idx + 1
+    data_row_end = max(data_row_start, block_end_row)
+
+    # 3. Collect per-column samples strictly from rows >= data_row_start
+    col_samples: dict[int, list[str]] = {}
+    for r_idx, r in col_samples_by_row:
+        if r_idx < data_row_start:
+            continue
+        for col_idx, val in enumerate(r, start=1):
+            if val is None:
+                continue
+            s = str(val).strip()
+            if not s or s.startswith("="):
+                continue
+            bucket = col_samples.setdefault(col_idx, [])
+            if len(bucket) < 30:
+                bucket.append(s)
+
+    max_cols = max(
+        len(header_row),
+        max((len(r) for _, r in top_rows), default=0),
+        max(col_samples.keys(), default=0),
+    )
+    headers_norm = [
+        str(header_row[i]).strip()
+        if (i < len(header_row) and header_row[i] is not None)
+        else ""
+        for i in range(max_cols)
+    ]
+    schema_sig = hashlib.sha1(
+        "|".join(h.lower() for h in headers_norm).encode("utf-8")
+    ).hexdigest()[:12]
+
+    estimated_data_rows = max(0, row_count - (header_abs_idx - top_rows[0][0] + 1))
+
+    for col_idx, header_text in enumerate(headers_norm, start=1):
+        samples = col_samples.get(col_idx, [])
+        if not samples:
+            continue
+
+        detected_type = _match_header_type(header_text)
+        source = "header"
+
+        if detected_type is None:
+            detected_type = _infer_column_type_by_sampling(samples)
+            source = "sampling"
+
+        if detected_type is None:
+            seen_col_vals: set[str] = set()
+            for s in samples:
+                if s in seen_col_vals:
+                    continue
+                if re.fullmatch(r"[-+]?\d+(?:[.,]\d+)?%?", s):
+                    continue
+                seen_col_vals.add(s)
+                free_text_chunks.append(s)
+            continue
+
+        if detected_type not in enabled_types:
+            continue
+
+        wl_lower = {w.strip().lower() for w in (whitelist or []) if w.strip()}
+        preview_samples = [
+            {
+                "original": s,
+                "masked": s
+                if _is_whitelisted_cell(s, wl_lower)
+                else format_partial_mask(s, detected_type),
+            }
+            for s in samples[:3]
+        ]
+
+        profiles.append(
+            ColumnProfile(
+                path=rel_path,
+                sheet=sheet_title,
+                col_index=col_idx,
+                col_letter=get_column_letter(col_idx),
+                header=header_text or f"Column {get_column_letter(col_idx)}",
+                entity_type=detected_type,
+                estimated_rows=estimated_data_rows,
+                detection_source=source,
+                schema_signature=schema_sig,
+                row_start=data_row_start,
+                row_end=data_row_end,
+                default_strategy="partial_mask",
+                samples=preview_samples,
+            )
+        )
+
+
 def profile_workbook(
     file_path: Path,
     rel_path: str,
@@ -210,9 +372,11 @@ def profile_workbook(
     sample_rows: int = 80,
     whitelist: list[str] | None = None,
 ) -> tuple[list[ColumnProfile], list[str]]:
-    """Stream-profile an Excel workbook using read_only=True in milliseconds.
+    """Stream-profile an entire Excel workbook using read_only=True.
 
-    Returns (detected_column_profiles, free_text_snippets_for_entity_scan).
+    Supports multiple vertically stacked sub-tables within a single sheet (separated by
+    blank rows or a new multi-column header row) so each sub-table gets its own scoped
+    row_start..row_end column profiles and full entity extraction beyond row 80.
     """
     profiles: list[ColumnProfile] = []
     free_text_chunks: list[str] = []
@@ -220,137 +384,51 @@ def profile_workbook(
     wb = load_workbook(filename=str(file_path), read_only=True, data_only=True)
     try:
         for ws in wb.worksheets:
-            rows_iter = ws.iter_rows(values_only=True)
-            header_row: tuple[Any, ...] | None = None
-            top_rows: list[tuple[Any, ...]] = []
-            col_samples: dict[int, list[str]] = {}
-            non_empty_counts: dict[int, int] = {}
-            total_sampled = 0
-
-            for row_idx, row in enumerate(rows_iter, start=1):
-                if row_idx <= 5:
-                    top_rows.append(row)
-                if row_idx == 1:
-                    header_row = row
-                    continue
-                if total_sampled >= sample_rows:
-                    break
-                total_sampled += 1
-                for col_idx, val in enumerate(row, start=1):
-                    if val is None:
-                        continue
-                    s = str(val).strip()
-                    if not s or s.startswith("="):
-                        continue
-                    non_empty_counts[col_idx] = non_empty_counts.get(col_idx, 0) + 1
-                    bucket = col_samples.setdefault(col_idx, [])
-                    if len(bucket) < 30:
-                        bucket.append(s)
-
-            if not header_row and not top_rows:
-                continue
-
-            # Always scan sheet title and all non-empty string cells in the first 5 rows
-            # (handles merged Row-1 titles + Row-2/3 multi-row headers like '白鹤滩雨量').
             if ws.title:
                 free_text_chunks.append(ws.title)
-            for r in top_rows:
-                for cell_val in r:
-                    if isinstance(cell_val, str) and cell_val.strip():
-                        free_text_chunks.append(cell_val.strip())
 
-            # Also combine vertically adjacent header cells in the first 4 rows
-            # (e.g. Row 2 = '白鹤滩', Row 3 = '雨量(mm)' -> '白鹤滩雨量(mm)')
-            for r_idx in range(min(3, len(top_rows) - 1)):
-                upper = top_rows[r_idx]
-                lower = top_rows[r_idx + 1]
-                for c_idx in range(min(len(upper), len(lower))):
-                    u_val = upper[c_idx]
-                    l_val = lower[c_idx]
-                    if (
-                        isinstance(u_val, str)
-                        and isinstance(l_val, str)
-                        and u_val.strip()
-                        and l_val.strip()
-                        and len(u_val.strip()) <= 12
-                        and len(l_val.strip()) <= 12
-                    ):
-                        free_text_chunks.append(f"{u_val.strip()}{l_val.strip()}")
+            top_rows: list[tuple[int, tuple[Any, ...]]] = []
+            sampled_rows: list[tuple[int, tuple[Any, ...]]] = []
+            block_end_row = 0
+            block_row_count = 0
 
-            # Pad headers_norm to the widest column seen across sampled rows so columns B..Z
-            # are NEVER dropped when Row 1 is a 1-cell merged title in read_only mode!
-            max_cols = max(
-                len(header_row) if header_row else 0,
-                max((len(r) for r in top_rows), default=0),
-                max(col_samples.keys(), default=0),
-            )
-            headers_norm = [
-                str(header_row[i]).strip()
-                if (header_row and i < len(header_row) and header_row[i] is not None)
-                else ""
-                for i in range(max_cols)
-            ]
-            schema_sig = hashlib.sha1(
-                "|".join(h.lower() for h in headers_norm).encode("utf-8")
-            ).hexdigest()[:12]
-
-            estimated_data_rows = max(0, (ws.max_row or 1) - 1)
-
-            for col_idx, header_text in enumerate(headers_norm, start=1):
-                samples = col_samples.get(col_idx, [])
-                if not samples:
-                    continue
-
-                detected_type = _match_header_type(header_text)
-                source = "header"
-
-                if detected_type is None:
-                    detected_type = _infer_column_type_by_sampling(samples)
-                    source = "sampling"
-
-                if detected_type is None:
-                    # Feed deduplicated non-numeric text samples (including short site/org
-                    # names like 'D站', '白鹤滩水文站', '星辰科技') to PrivacyDetector.
-                    seen_col_vals: set[str] = set()
-                    for s in samples:
-                        if s in seen_col_vals:
-                            continue
-                        # Skip pure numbers / simple dates to keep extraction fast & clean
-                        if re.fullmatch(r"[-+]?\d+(?:[.,]\d+)?%?", s):
-                            continue
-                        seen_col_vals.add(s)
-                        free_text_chunks.append(s)
-                    continue
-
-                if detected_type not in enabled_types:
-                    continue
-
-                wl_lower = {w.strip().lower() for w in (whitelist or []) if w.strip()}
-                preview_samples = [
-                    {
-                        "original": s,
-                        "masked": s
-                        if _is_whitelisted_cell(s, wl_lower)
-                        else format_partial_mask(s, detected_type),
-                    }
-                    for s in samples[:3]
-                ]
-
-                profiles.append(
-                    ColumnProfile(
-                        path=rel_path,
-                        sheet=ws.title,
-                        col_index=col_idx,
-                        col_letter=get_column_letter(col_idx),
-                        header=header_text or f"Column {get_column_letter(col_idx)}",
-                        entity_type=detected_type,
-                        estimated_rows=estimated_data_rows,
-                        detection_source=source,
-                        schema_signature=schema_sig,
-                        default_strategy="partial_mask",
-                        samples=preview_samples,
+            def _flush() -> None:
+                nonlocal top_rows, sampled_rows, block_end_row, block_row_count
+                if top_rows:
+                    _flush_subtable_block(
+                        rel_path=rel_path,
+                        sheet_title=ws.title,
+                        top_rows=top_rows,
+                        block_end_row=block_end_row,
+                        row_count=block_row_count,
+                        col_samples_by_row=sampled_rows,
+                        enabled_types=enabled_types,
+                        whitelist=whitelist,
+                        profiles=profiles,
+                        free_text_chunks=free_text_chunks,
                     )
-                )
+                top_rows = []
+                sampled_rows = []
+                block_end_row = 0
+                block_row_count = 0
+
+            for row_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                if _is_row_empty(row):
+                    if top_rows:
+                        _flush()
+                    continue
+
+                if block_row_count >= 3 and _count_header_keyword_hits(row) >= 2:
+                    _flush()
+
+                if len(top_rows) < 5:
+                    top_rows.append((row_idx, row))
+                if len(sampled_rows) < sample_rows:
+                    sampled_rows.append((row_idx, row))
+                block_end_row = row_idx
+                block_row_count += 1
+
+            _flush()
     finally:
         wb.close()
 
@@ -394,13 +472,16 @@ def apply_workbook_column_strategies(
                 col_idx = int(rule["col_index"])
                 strategy = str(rule["strategy"])
                 etype = str(rule.get("entity_type", "person"))
+                r_start = max(2, int(rule.get("row_start") or 2))
+                raw_end = rule.get("row_end")
+                r_end = min(max_row, int(raw_end)) if raw_end else max_row
                 formula_skipped = 0
 
                 code_map = consistent_code_maps.setdefault(etype, {})
                 prefix = _CODE_PREFIX.get(etype, "ITEM_")
                 wl_lower = {w.strip().lower() for w in (whitelist or []) if w.strip()}
 
-                for row_idx in range(2, max_row + 1):
+                for row_idx in range(r_start, r_end + 1):
                     cell = ws.cell(row=row_idx, column=col_idx)
                     val = cell.value
                     if val is None:

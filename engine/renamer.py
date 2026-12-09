@@ -166,6 +166,8 @@ def _auto_enrich_config_if_needed(config: TaskConfig) -> tuple[list[ReplacementR
                     "col_index": col["col_index"],
                     "entity_type": col["entity_type"],
                     "strategy": col.get("default_strategy", "partial_mask"),
+                    "row_start": col.get("row_start"),
+                    "row_end": col.get("row_end"),
                 }
             )
 
@@ -421,6 +423,8 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                                     "col_index": cp_dict["col_index"],
                                     "entity_type": cp_dict["entity_type"],
                                     "strategy": cp_dict.get("default_strategy", "partial_mask"),
+                                    "row_start": cp_dict.get("row_start"),
+                                    "row_end": cp_dict.get("row_end"),
                                 }
                             )
                         detected_chunks.extend(free_chunks)

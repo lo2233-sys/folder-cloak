@@ -43,6 +43,8 @@ export interface TableColumnStrategyInput {
   col_index: number;
   entity_type: PrivacyEntityType;
   strategy: TableColumnStrategy;
+  row_start?: number;
+  row_end?: number | null;
 }
 
 export interface TaskConfigPayload {
@@ -131,6 +133,8 @@ export interface TableColumnProfile {
   estimated_rows: number;
   detection_source: "header" | "sampling";
   schema_signature: string;
+  row_start?: number;
+  row_end?: number | null;
   default_strategy: TableColumnStrategy;
   samples: Array<{ original: string; masked: string }>;
 }

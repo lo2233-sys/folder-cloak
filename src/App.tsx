@@ -270,6 +270,8 @@ export default function App() {
           col_index: col.col_index,
           entity_type: col.entity_type,
           strategy,
+          row_start: col.row_start,
+          row_end: col.row_end,
         });
       }
     }
