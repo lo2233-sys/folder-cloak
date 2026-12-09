@@ -408,4 +408,54 @@ def test_legacy_doc_auto_extracts_entities_during_dry_run_scan(tmp_path: Path) -
     assert list(src_dir.iterdir()) == [doc_path]
 
 
+def test_excel_short_cells_titles_and_filenames_extract_entities(tmp_path: Path) -> None:
+    """Excel sheet names, Row-1 titles, short text cells (<15 chars), and filenames must be extracted."""
+    src_dir = tmp_path / "excel_short_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    xlsx_path = src_dir / "D站2025实测数据.xlsx"
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "白鹤滩水文站"
+    ws.append(["东湖水库汛期观测表", "", ""])
+    ws.append(["站点", "水位", "流量"])
+    ws.append(["上游监测点", 123.45, 56.7])
+    ws.append(["A1点", 124.10, 58.2])
+    wb.save(str(xlsx_path))
+    wb.close()
+
+    cfg_path = tmp_path / "excel_short_scan.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "rules": [],
+                "options": {
+                    "auto_detect": True,
+                    "rename_files": True,
+                    "rename_dirs": True,
+                    "replace_content": True,
+                    "clear_metadata": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc, events, stderr = _run_cli("scan", "--config", str(cfg_path))
+    assert rc == 0, f"scan failed: {stderr}"
+
+    scan_res = next(e for e in events if e["type"] == "result")["data"]
+    other_vals = {
+        e["value"] for e in scan_res["detected_entities"] if e["entity_type"] == "other"
+    }
+    assert "D站" in other_vals
+    assert "白鹤滩水文站" in other_vals
+    assert "东湖水库" in other_vals
+    assert "上游监测点" in other_vals
+    assert "A1点" in other_vals
+
+
+
 

@@ -247,6 +247,14 @@ def profile_workbook(
             if not header_row:
                 continue
 
+            # Always scan sheet title and Row 1 (often contains merged report titles,
+            # station/project names, or organization names)
+            if ws.title:
+                free_text_chunks.append(ws.title)
+            for h in header_row:
+                if isinstance(h, str) and h.strip():
+                    free_text_chunks.append(h.strip())
+
             headers_norm = [
                 str(h).strip() if h is not None else "" for h in header_row
             ]
@@ -261,8 +269,6 @@ def profile_workbook(
                 if not samples:
                     continue
 
-                # Check if free-text remarks column (average length >= 15 chars)
-                avg_len = sum(len(s) for s in samples) / len(samples)
                 detected_type = _match_header_type(header_text)
                 source = "header"
 
@@ -271,8 +277,17 @@ def profile_workbook(
                     source = "sampling"
 
                 if detected_type is None:
-                    if avg_len >= 15:
-                        free_text_chunks.extend(samples)
+                    # Feed deduplicated non-numeric text samples (including short site/org
+                    # names like 'D站', '白鹤滩水文站', '星辰科技') to PrivacyDetector.
+                    seen_col_vals: set[str] = set()
+                    for s in samples:
+                        if s in seen_col_vals:
+                            continue
+                        # Skip pure numbers / simple dates to keep extraction fast & clean
+                        if re.fullmatch(r"[-+]?\d+(?:[.,]\d+)?%?", s):
+                            continue
+                        seen_col_vals.add(s)
+                        free_text_chunks.append(s)
                     continue
 
                 if detected_type not in enabled_types:

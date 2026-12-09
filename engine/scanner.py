@@ -291,12 +291,33 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
     # (entity_type, value) -> {entity_type, value, suggested_mask, country, count, files: set}
     entity_agg: dict[tuple[str, str], dict[str, Any]] = {}
 
+    def _record_entities(text_chunk: str, file_rel: str) -> None:
+        if detector is None or not text_chunk:
+            return
+        for ent in detector.extract(text_chunk):
+            key = (ent.entity_type, ent.value)
+            item = entity_agg.get(key)
+            if item is None:
+                entity_agg[key] = {
+                    "entity_type": ent.entity_type,
+                    "value": ent.value,
+                    "suggested_mask": ent.suggested_mask,
+                    "country": ent.country,
+                    "count": 1,
+                    "files": {file_rel},
+                }
+            else:
+                item["count"] += 1
+                item["files"].add(file_rel)
+
     # 1. Scan directory names
     for idx, d_path in enumerate(dirs, start=1):
         rel = _rel_posix(d_path, source_dir)
         new_name, name_hits = _preview_name(
             d_path.name, is_dir=True, engine=engine, config=config, counter=idx
         )
+        if detector is not None and config.options.rename_dirs:
+            _record_entities(d_path.name, rel)
         if new_name != d_path.name:
             dir_previews.append(
                 {
@@ -318,6 +339,8 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
         new_name, name_hits = _preview_name(
             f_path.name, is_dir=False, engine=engine, config=config, counter=idx
         )
+        if detector is not None and config.options.rename_files:
+            _record_entities(f_path.stem, rel)
 
         content_hits: dict[str, int] = {}
         file_warnings: list[dict[str, Any]] = []
