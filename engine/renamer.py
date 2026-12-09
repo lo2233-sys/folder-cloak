@@ -453,13 +453,18 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
             reverse_collisions.update(_detect_preexisting_replacements(f_path, effective_rules))
 
         # Apply table column strategies first for large Excel files
-        if ext in {".xlsx", ".xlsm"} and effective_rel_after_conv in col_strategies_by_file:
+        # (also match original pre-conversion rel path for legacy .xls/.et files)
+        file_col_strategies = (
+            col_strategies_by_file.get(effective_rel_after_conv)
+            or col_strategies_by_file.get(rel)
+        )
+        if ext in {".xlsx", ".xlsm"} and file_col_strategies:
             from engine.table_profiler import apply_workbook_column_strategies
 
             try:
                 masked_cnt, col_warnings = apply_workbook_column_strategies(
                     f_path,
-                    col_strategies_by_file[effective_rel_after_conv],
+                    file_col_strategies,
                     consistent_code_maps,
                     whitelist=opts.whitelist,
                 )

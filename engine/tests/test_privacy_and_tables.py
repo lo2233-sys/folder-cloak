@@ -354,3 +354,58 @@ def test_other_category_extraction_filtering_and_opt_in_only(tmp_path: Path) -> 
     assert "Station D" in out_text
 
 
+def test_legacy_doc_auto_extracts_entities_during_dry_run_scan(tmp_path: Path) -> None:
+    """Dry-Run scan must auto-extract entities from legacy Office files without modifying source_dir."""
+    import platform
+    import shutil
+
+    if platform.system().lower() != "darwin" or not (
+        shutil.which("textutil") or Path("/usr/bin/textutil").exists()
+    ):
+        return
+
+    src_dir = tmp_path / "legacy_scan_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    txt_tmp = tmp_path / "seed.txt"
+    txt_tmp.write_text(
+        "汇报人：张三丰\n邮箱：legacy.scan@example.com\n站点：白鹤滩水文站、D站\n",
+        encoding="utf-8",
+    )
+    doc_path = src_dir / "旧版报告.doc"
+    subprocess.run(
+        ["/usr/bin/textutil", "-convert", "doc", str(txt_tmp), "-output", str(doc_path)],
+        check=True,
+    )
+
+    cfg_path = tmp_path / "legacy_scan.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "rules": [],
+                "options": {
+                    "auto_detect": True,
+                    "rename_files": False,
+                    "rename_dirs": False,
+                    "replace_content": True,
+                    "clear_metadata": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc, events, stderr = _run_cli("scan", "--config", str(cfg_path))
+    assert rc == 0, f"scan failed: {stderr}"
+
+    scan_res = next(e for e in events if e["type"] == "result")["data"]
+    found = {(e["entity_type"], e["value"]) for e in scan_res["detected_entities"]}
+    assert ("email", "legacy.scan@example.com") in found
+    assert ("other", "白鹤滩水文站") in found
+    assert ("other", "D站") in found
+    # Source directory must remain untouched (no .docx created alongside .doc)
+    assert list(src_dir.iterdir()) == [doc_path]
+
+
+

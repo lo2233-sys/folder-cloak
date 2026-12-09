@@ -5,10 +5,17 @@ auto-detected 6-country privacy entities, and large Excel column profiling.
 from __future__ import annotations
 
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
-from engine.handlers import SUPPORTED_EXTENSIONS, process_document
+from engine.handlers import (
+    LEGACY_OFFICE_EXTENSIONS,
+    SUPPORTED_EXTENSIONS,
+    convert_legacy_office_file,
+    process_document,
+)
 from engine.handlers.image_handler import IMAGE_EXTENSIONS, extract_image_ocr_text
 from engine.handlers.text_handler import TEXT_EXTENSIONS, _read_text_with_encoding
 from engine.privacy_detector import PrivacyDetector
@@ -361,6 +368,49 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
                             else:
                                 item["count"] += 1
                                 item["files"].add(rel)
+                except Exception:
+                    pass
+            elif ext in LEGACY_OFFICE_EXTENSIONS:
+                # Non-destructive scan: convert a temporary copy so source_dir is never touched,
+                # allowing auto-extracted terms & table columns to appear in Preview for .xls/.doc/.ppt.
+                try:
+                    with tempfile.TemporaryDirectory(prefix="fc_scan_legacy_") as tmp_dir:
+                        tmp_copy = Path(tmp_dir) / f_path.name
+                        shutil.copy2(f_path, tmp_copy)
+                        converted_path, _backend = convert_legacy_office_file(tmp_copy)
+                        if converted_path is not None:
+                            conv_ext = converted_path.suffix.lower()
+                            legacy_chunks: list[str] = []
+                            if conv_ext in {".xlsx", ".xlsm"}:
+                                col_profiles, free_chunks = profile_workbook(
+                                    converted_path,
+                                    rel,
+                                    enabled_types=set(config.options.auto_detect_types),
+                                    whitelist=config.options.whitelist,
+                                )
+                                for cp in col_profiles:
+                                    table_columns.append(cp.to_dict())
+                                legacy_chunks.extend(free_chunks)
+                            else:
+                                legacy_chunks, _ = _extract_document_text_for_auto_detect(
+                                    converted_path
+                                )
+                            for chunk in legacy_chunks:
+                                for ent in detector.extract(chunk):
+                                    key = (ent.entity_type, ent.value)
+                                    item = entity_agg.get(key)
+                                    if item is None:
+                                        entity_agg[key] = {
+                                            "entity_type": ent.entity_type,
+                                            "value": ent.value,
+                                            "suggested_mask": ent.suggested_mask,
+                                            "country": ent.country,
+                                            "count": 1,
+                                            "files": {rel},
+                                        }
+                                    else:
+                                        item["count"] += 1
+                                        item["files"].add(rel)
                 except Exception:
                     pass
             elif ext in SUPPORTED_EXTENSIONS:
