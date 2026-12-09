@@ -372,6 +372,47 @@ _ROMANCE_GENERIC_STEMS: frozenset[str] = frozenset({
     "nationale", "centrale", "principale", "générale", "urgence", "données", "information",
     "services", "essai", "pilote", "énergie", "eau", "nord", "sud", "est", "ouest",
 })
+
+# Cross-industry metric/indicator headers & cells (e.g. '白鹤滩雨量', '溪洛渡水位(mm)', '宁德销量', 'Hoover Rainfall')
+_CN_METRIC_SUFFIXES = (
+    r"(?:降雨量|降水量|雨量|降雨|降水|水位|流量|入库|出库|库容|泄流|径流|蒸发量|含沙量|水质|"
+    r"发电量|用电量|负荷|能耗|产量|销量|营收|利润|库存|吞吐量|产能|出货量)"
+)
+_RE_CN_OTHER_METRIC = re.compile(
+    rf"([\u4e00-\u9fa5]{{2,8}})[\s_\-（(]?({_CN_METRIC_SUFFIXES})"
+)
+_CN_METRIC_GENERIC_STEMS: frozenset[str] = frozenset({
+    "日均", "月均", "年均", "时均", "平均", "最大", "最小", "最高", "最低", "累计", "累积",
+    "小时", "时段", "逐日", "逐月", "逐时", "前期", "后期", "当前", "历史", "实测", "观测",
+    "监测", "预报", "预测", "设计", "校核", "正常", "汛限", "防洪", "兴利", "洪峰", "区间",
+    "流域", "入库", "出库", "下泄", "总计", "合计", "小计", "实际", "计划", "目标", "有效",
+    "可用", "全部", "全站", "全厂", "全网", "综合", "单位", "人均", "净增", "同比", "环比",
+    "本年", "本月", "本日", "上年", "上月", "昨日", "今日", "年度", "月度", "季度", "日常",
+    "标准", "基准", "额定", "峰值", "谷值", "均值", "总装", "装机", "发电", "供电", "用电",
+    "工业", "农业", "商业", "居民", "生活", "生态", "环境", "区域", "全国", "全省", "全市",
+    "上游", "下游", "中游", "左岸", "右岸", "一期", "二期", "三期", "主要", "核心", "重点",
+})
+_RE_EN_OTHER_METRIC = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z][A-Za-z0-9\-]{2,20})\s+"
+    r"(?:Rainfall|Precipitation|Water\s+Level|Discharge|Inflow|Outflow|Storage|Generation|Throughput|Production|Output|Sales|Revenue|Load)(?![A-Za-z0-9])"
+)
+_EN_METRIC_GENERIC_STEMS: frozenset[str] = _EN_OTHER_GENERIC_STEMS | frozenset({
+    "total", "daily", "monthly", "annual", "hourly", "average", "mean", "max", "min",
+    "peak", "observed", "forecast", "design", "net", "gross", "current", "normal",
+    "cumulative", "actual", "target", "planned", "estimated", "historical", "baseline",
+})
+_RE_JP_OTHER_METRIC = re.compile(
+    r"([\u4e00-\u9fa5\u30a0-\u30ff]{2,6})(?:降水量|雨量|水位|流量|流入量|流出量|貯水量|発電量|生産量|販売量|売上|負荷)"
+)
+_JP_METRIC_GENERIC_STEMS: frozenset[str] = _JP_OTHER_GENERIC_STEMS | frozenset({
+    "最大", "最小", "平均", "累計", "時間", "観測", "予測", "計画", "実績", "現在", "通常", "合計", "日別", "月別", "年間",
+})
+_RE_KR_OTHER_METRIC = re.compile(
+    r"([\uac00-\ud7a3]{2,6})\s?(?:강우량|강수량|수위|유량|유입량|방류량|저수량|발전량|생산량|판매량|매출|부하)"
+)
+_KR_METRIC_GENERIC_STEMS: frozenset[str] = _KR_OTHER_GENERIC_STEMS | frozenset({
+    "최대", "최소", "평균", "누적", "시간", "관측", "예측", "계획", "실적", "현재", "정상", "합계", "일간", "월간", "연간",
+})
 _RE_CN_LEADING_FUNC = re.compile(
     r"^(?:\d{2,4}年(?:\d{1,2}月)?(?:\d{1,2}日)?|位于|到达|来自|经过|通过|关于|针对|包括|涉及|新建|改建|扩建|建设|上述|以下|"
     r"在|至|到|从|由|向|对|与|和|及|或|为|是|有|将|把|被|按|经|以|于|的|了|着|过|等|该|本|此|其|各|某)+"
@@ -590,5 +631,28 @@ class PrivacyDetector:
                 fr_stem = m.group(1).strip()
                 if fr_stem and fr_stem.lower() not in _ROMANCE_GENERIC_STEMS:
                     _add("other", fr_stem, "FR")
+            # Cross-industry metric headers/cells (e.g. '白鹤滩雨量', '溪洛渡水位(mm)', 'Hoover Rainfall')
+            for m in _RE_CN_OTHER_METRIC.finditer(text):
+                m_stem = _RE_CN_LEADING_FUNC.sub("", m.group(1)).strip()
+                if (
+                    _RE_CN_PURE_STEM.match(m_stem)
+                    and m_stem not in _CN_METRIC_GENERIC_STEMS
+                    and m_stem not in _CN_OTHER_STOPWORDS
+                    and m_stem not in _CN_OTHER_GENERIC_STEMS
+                    and not m_stem.startswith(_CN_OTHER_GENERIC_PREFIXES)
+                ):
+                    _add("other", m_stem, "CN")
+            for m in _RE_EN_OTHER_METRIC.finditer(text):
+                en_m = m.group(1).strip()
+                if en_m and en_m.lower() not in _EN_METRIC_GENERIC_STEMS:
+                    _add("other", en_m, "EN")
+            for m in _RE_JP_OTHER_METRIC.finditer(text):
+                jp_m = m.group(1).strip()
+                if jp_m and jp_m not in _JP_METRIC_GENERIC_STEMS and jp_m not in _CN_METRIC_GENERIC_STEMS:
+                    _add("other", jp_m, "JP")
+            for m in _RE_KR_OTHER_METRIC.finditer(text):
+                kr_m = m.group(1).strip()
+                if kr_m and kr_m not in _KR_METRIC_GENERIC_STEMS:
+                    _add("other", kr_m, "KR")
 
         return found

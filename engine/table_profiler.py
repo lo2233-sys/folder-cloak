@@ -222,11 +222,14 @@ def profile_workbook(
         for ws in wb.worksheets:
             rows_iter = ws.iter_rows(values_only=True)
             header_row: tuple[Any, ...] | None = None
+            top_rows: list[tuple[Any, ...]] = []
             col_samples: dict[int, list[str]] = {}
             non_empty_counts: dict[int, int] = {}
             total_sampled = 0
 
             for row_idx, row in enumerate(rows_iter, start=1):
+                if row_idx <= 5:
+                    top_rows.append(row)
                 if row_idx == 1:
                     header_row = row
                     continue
@@ -244,19 +247,48 @@ def profile_workbook(
                     if len(bucket) < 30:
                         bucket.append(s)
 
-            if not header_row:
+            if not header_row and not top_rows:
                 continue
 
-            # Always scan sheet title and Row 1 (often contains merged report titles,
-            # station/project names, or organization names)
+            # Always scan sheet title and all non-empty string cells in the first 5 rows
+            # (handles merged Row-1 titles + Row-2/3 multi-row headers like '白鹤滩雨量').
             if ws.title:
                 free_text_chunks.append(ws.title)
-            for h in header_row:
-                if isinstance(h, str) and h.strip():
-                    free_text_chunks.append(h.strip())
+            for r in top_rows:
+                for cell_val in r:
+                    if isinstance(cell_val, str) and cell_val.strip():
+                        free_text_chunks.append(cell_val.strip())
 
+            # Also combine vertically adjacent header cells in the first 4 rows
+            # (e.g. Row 2 = '白鹤滩', Row 3 = '雨量(mm)' -> '白鹤滩雨量(mm)')
+            for r_idx in range(min(3, len(top_rows) - 1)):
+                upper = top_rows[r_idx]
+                lower = top_rows[r_idx + 1]
+                for c_idx in range(min(len(upper), len(lower))):
+                    u_val = upper[c_idx]
+                    l_val = lower[c_idx]
+                    if (
+                        isinstance(u_val, str)
+                        and isinstance(l_val, str)
+                        and u_val.strip()
+                        and l_val.strip()
+                        and len(u_val.strip()) <= 12
+                        and len(l_val.strip()) <= 12
+                    ):
+                        free_text_chunks.append(f"{u_val.strip()}{l_val.strip()}")
+
+            # Pad headers_norm to the widest column seen across sampled rows so columns B..Z
+            # are NEVER dropped when Row 1 is a 1-cell merged title in read_only mode!
+            max_cols = max(
+                len(header_row) if header_row else 0,
+                max((len(r) for r in top_rows), default=0),
+                max(col_samples.keys(), default=0),
+            )
             headers_norm = [
-                str(h).strip() if h is not None else "" for h in header_row
+                str(header_row[i]).strip()
+                if (header_row and i < len(header_row) and header_row[i] is not None)
+                else ""
+                for i in range(max_cols)
             ]
             schema_sig = hashlib.sha1(
                 "|".join(h.lower() for h in headers_norm).encode("utf-8")

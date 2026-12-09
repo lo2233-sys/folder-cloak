@@ -544,6 +544,70 @@ def test_six_language_other_core_stems_and_generic_rejection() -> None:
         assert generic not in other_vals
 
 
+def test_excel_merged_row1_title_and_metric_headers_extraction(tmp_path: Path) -> None:
+    """Row-1 1-cell merged title must NOT truncate Row-2+ columns; 'xx雨量'/'xx水位' must extract 'xx'."""
+    src_dir = tmp_path / "rainfall_src"
+    src_dir.mkdir(parents=True, exist_ok=True)
+    xlsx_path = src_dir / "2025汛期雨量统计.xlsx"
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "逐日雨量"
+    # Row 1 has ONLY 1 non-empty cell (merged title) — previously truncated all columns B..H!
+    ws.append(["2025年汛期雨量汇总表"])
+    # Row 2 has real multi-column metric headers
+    ws.append([
+        "日期",
+        "白鹤滩雨量",
+        "溪洛渡雨量(mm)",
+        "向家坝水位",
+        "宁德销量",
+        "总雨量",
+        "日均雨量",
+        "Hoover Rainfall",
+        "Total Rainfall",
+    ])
+    # Row 3-4 have numeric data + a split 2-row header test in col 10
+    ws.append(["2025-07-01", 12.5, 8.0, 540.2, 1200, 20.5, 10.2, 15.0, 35.0, "乌东德"])
+    ws.append(["2025-07-02", 5.0, 3.2, 541.0, 1300, 8.2, 4.1, 10.0, 20.0, "雨量(mm)"])
+    wb.save(str(xlsx_path))
+    wb.close()
+
+    cfg_path = tmp_path / "rainfall_scan.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "rules": [],
+                "options": {
+                    "auto_detect": True,
+                    "rename_files": True,
+                    "rename_dirs": True,
+                    "replace_content": True,
+                    "clear_metadata": False,
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    rc, events, stderr = _run_cli("scan", "--config", str(cfg_path))
+    assert rc == 0, f"scan failed: {stderr}"
+
+    scan_res = next(e for e in events if e["type"] == "result")["data"]
+    other_vals = {
+        e["value"] for e in scan_res["detected_entities"] if e["entity_type"] == "other"
+    }
+
+    for expected in ("白鹤滩", "溪洛渡", "向家坝", "宁德", "Hoover", "乌东德"):
+        assert expected in other_vals
+
+    for generic in ("总雨量", "日均", "日均雨量", "Total"):
+        assert generic not in other_vals
+
+
+
 
 
 
