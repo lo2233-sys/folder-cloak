@@ -461,5 +461,90 @@ def test_excel_short_cells_titles_and_filenames_extract_entities(tmp_path: Path)
     assert "A1点" in other_vals
 
 
+def test_cross_industry_other_core_stems_and_generic_rejection() -> None:
+    """Cross-industry facilities extract only proper-name stems while rejecting common high-frequency phrases."""
+    text = (
+        "能源：大亚湾核电站、长庆油田；"
+        "交通：洋山港区、洋山码头、天府机场；"
+        "科研与园区：张江实验室、张江科技园、中关村数据中心；"
+        "不应误提的高频通用词：应急指挥中心、智慧产业园、国家实验室、数据分析项目、重点工程、污水处理厂、火车站。"
+    )
+    detector = PrivacyDetector()
+    other_vals = {
+        e.value for e in detector.extract(text) if e.entity_type == "other"
+    }
+
+    for expected in ("大亚湾", "长庆", "洋山", "天府", "张江", "中关村"):
+        assert expected in other_vals
+
+    for generic in (
+        "应急", "应急指挥中心", "智慧", "智慧产业园",
+        "国家", "国家实验室", "数据", "数据分析项目",
+        "重点", "重点工程", "污水", "污水处理厂", "火车站",
+    ):
+        assert generic not in other_vals
+
+
+def test_six_language_other_core_stems_and_generic_rejection() -> None:
+    """'other' extracts core proper-name stems across CN/EN/JP/KR/ES/FR while rejecting generic phrases."""
+    text = (
+        "EN: Hoover Dam, Rotterdam Port, Fukushima Nuclear Plant, National Laboratory, Emergency Data Center. "
+        "JP: 羽田空港、筑波研究所、国立研究所、緊急データセンター。"
+        "KR: 인천공항, 판교데이터센터, 국립연구소, 비상데이터센터. "
+        "ES: Central de Almaraz, Puerto de Valencia, Central de Emergencia. "
+        "FR: Centrale de Gravelines, Aéroport d'Orly, Centre de Données d'Urgence."
+    )
+    detector = PrivacyDetector()
+    other_vals = {
+        e.value for e in detector.extract(text) if e.entity_type == "other"
+    }
+
+    for expected in (
+        "Hoover", "Rotterdam", "Fukushima",
+        "羽田", "筑波",
+        "인천", "판교",
+        "Almaraz", "Valencia",
+        "Gravelines", "Orly",
+    ):
+        assert expected in other_vals
+
+    for generic in (
+        "National", "Emergency", "国立", "緊急", "국립", "비상", "Emergencia", "Urgence"
+    ):
+        assert generic not in other_vals
+
+
+
+def test_six_language_other_core_stems_and_generic_rejection() -> None:
+    """'other' extracts core proper-name stems across CN/EN/JP/KR/ES/FR while rejecting generic phrases."""
+    text = (
+        "EN: Hoover Dam, Rotterdam Port, Fukushima Nuclear Plant, National Laboratory, Emergency Data Center. "
+        "JP: 羽田空港、筑波研究所、国立研究所、緊急データセンター。"
+        "KR: 인천공항, 판교데이터센터, 국립연구소, 비상데이터센터. "
+        "ES: Central de Almaraz, Puerto de Valencia, Central de Emergencia. "
+        "FR: Centrale de Gravelines, Aéroport d'Orly, Centre de Données d'Urgence."
+    )
+    detector = PrivacyDetector()
+    other_vals = {
+        e.value for e in detector.extract(text) if e.entity_type == "other"
+    }
+
+    for expected in (
+        "Hoover", "Rotterdam", "Fukushima",
+        "羽田", "筑波",
+        "인천", "판교",
+        "Almaraz", "Valencia",
+        "Gravelines", "Orly",
+    ):
+        assert expected in other_vals
+
+    for generic in (
+        "National", "Emergency", "国立", "緊急", "국립", "비상", "Emergencia", "Urgence"
+    ):
+        assert generic not in other_vals
+
+
+
+
 
 

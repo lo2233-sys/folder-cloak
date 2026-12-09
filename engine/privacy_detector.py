@@ -294,12 +294,26 @@ _RE_JP_POSTAL_ADDR = re.compile(
     r"〒?\d{3}-\d{4}\s*[\u4e00-\u9fa5\u3040-\u30ff0-9\-－]{4,30}"
 )
 
-# Layer 2 (Opt-in): Domain-specific Sites / Points / Facilities / Projects / Code Names
+# Layer 2 (Opt-in): Cross-Industry Sites / Facilities / Hubs / Projects / Code Names
+# Extracts ONLY the proper-name core stem (e.g. '白鹤滩', '大亚湾', '洋山', '张江', '长庆')
+# so one rule masks all variants while preserving domain nouns and never touching common words.
 _CN_OTHER_SUFFIXES = (
-    r"(?:水文站|雨量站|水位站|水情站|气象站|观测站|监测站|测雨站|遥测站|泥沙站|蒸发站|墒情站|水质站|流量站|潮位站|"
-    r"变电站|水电站|泵站|电站|工作站|服务站|测站|基站|"
-    r"监测点|观测点|采样点|控制点|测量点|点位|站点|"
-    r"水库|水闸|大坝|枢纽|库区|灌区|流域|厂区|园区|基地|片区|标段|工程|项目)"
+    r"(?:"
+    # Hydrology / Meteorology / Environment
+    r"水文站|雨量站|水位站|水情站|气象站|观测站|监测站|测雨站|遥测站|泥沙站|蒸发站|墒情站|水质站|流量站|潮位站|"
+    r"水库|水闸|大坝|枢纽|库区|灌区|流域|污水厂|净水厂|水厂|"
+    # Energy / Power / Chemical / Manufacturing / Mining
+    r"核电站|水电站|火电厂|发电厂|风电场|光伏电站|变电站|换流站|升压站|开关站|储能站|泵站|电站|加氢站|"
+    r"炼油厂|化工厂|制造厂|装配厂|储油库|油田|气田|矿区|煤矿|矿井|井区|"
+    r"产业园|工业园|科技园|软件园|物流园|厂区|生产基地|研发基地|实验基地|基地|"
+    # Transport / Port / Infrastructure
+    r"港区|码头|港口|机场|航站楼|编组站|车辆段|检修基地|大桥|隧道|"
+    # Research / Tech / Medical / Operations Centers (specific compounds only)
+    r"实验室|数据中心|算力中心|超算中心|研发中心|研究中心|监测中心|检测中心|指挥中心|调度中心|运营中心|疾控中心|物流中心|配送中心|"
+    r"院区|校区|分院|"
+    # General Sites / Points / Projects
+    r"工作站|服务站|测站|基站|监测点|观测点|采样点|控制点|测量点|点位|站点|片区|标段|工程|项目"
+    r")"
 )
 _RE_CN_OTHER_COMPOUND = re.compile(
     rf"([A-Za-z0-9\u4e00-\u9fa5]{{1,10}}?)({_CN_OTHER_SUFFIXES})"
@@ -308,9 +322,56 @@ _RE_CN_PURE_STEM = re.compile(r"^[\u4e00-\u9fa5]{2,8}$")
 _RE_CN_OTHER_SHORT_SITE = re.compile(
     r"(?<![A-Za-z0-9])([A-Za-z](?:\d{0,3})?(?:号)?(?:站|点|库|坝|厂|区)|\d{1,3}号(?:站|点|库|坝|厂|区|标段))"
 )
-_RE_EN_OTHER_NOUN = re.compile(
-    r"(?<![A-Za-z0-9])(?:Station|Site|Point|Project|Plant|Facility|Depot|Terminal|Reservoir|Dam|Block|Zone|Sector|Unit)\s+[A-Z0-9][A-Za-z0-9\-]{0,16}(?![A-Za-z0-9])"
+_RE_EN_OTHER_CODE = re.compile(
+    r"(?<![A-Za-z0-9])(?:Station|Site|Point|Project|Plant|Facility|Depot|Terminal|Reservoir|Dam|Block|Zone|Sector|Unit|Lab|Port|Campus)\s+[A-Z0-9][A-Za-z0-9\-]{0,16}(?![A-Za-z0-9])"
 )
+_RE_EN_OTHER_STEM = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z][A-Za-z0-9\-]{2,20}(?:\s+[A-Z][A-Za-z0-9\-]{2,16})??)\s+"
+    r"(?:Power\s+Plant|Nuclear\s+Plant|Hydro\s+Plant|Solar\s+Plant|Wind\s+Farm|Data\s+Center|Research\s+Center|Station|Substation|Plant|Refinery|Dam|Reservoir|Port|Terminal|Airport|Depot|Facility|Laboratory|Lab|Campus|Mine|Oilfield|Project)(?![A-Za-z0-9])"
+)
+_EN_OTHER_GENERIC_STEMS: frozenset[str] = frozenset({
+    "national", "central", "main", "north", "south", "east", "west", "upper", "lower",
+    "new", "old", "smart", "green", "public", "general", "emergency", "regional", "local",
+    "municipal", "industrial", "data", "test", "pilot", "standard", "primary", "secondary",
+    "backup", "key", "major", "core", "global", "international", "state", "federal", "city",
+    "the", "this", "that", "our", "each", "all", "other", "service", "water", "power", "energy",
+})
+
+# Japanese (JP) facilities -> extract core proper-name stem
+_RE_JP_OTHER_COMPOUND = re.compile(
+    r"([\u4e00-\u9fa5\u30a0-\u30ff]{2,8})(?:発電所|変電所|観測所|研究所|実験室|データセンター|工場|製造所|製油所|空港|港湾|埠頭|ダム|貯水池|基地|キャンパス|プロジェクト)"
+)
+_JP_OTHER_GENERIC_STEMS: frozenset[str] = frozenset({
+    "国立", "県立", "市立", "中央", "総合", "主要", "重点", "新型", "既存", "緊急",
+    "防災", "公共", "一般", "標準", "実証", "試験", "データ", "情報", "スマート", "地域", "全国", "国際",
+})
+
+# Korean (KR) facilities -> extract core proper-name stem
+_RE_KR_OTHER_COMPOUND = re.compile(
+    r"([\uac00-\ud7a3]{2,8})\s?(?:발전소|변전소|관측소|연구소|실험실|데이터센터|공장|제조소|공항|항만|부두|댐|저수지|기지|캠퍼스|단지|프로젝트)"
+)
+_KR_OTHER_GENERIC_STEMS: frozenset[str] = frozenset({
+    "국립", "시립", "도립", "중앙", "종합", "주요", "중점", "신규", "기존", "비상",
+    "공공", "일반", "표준", "시범", "시험", "데이터", "정보", "스마트", "지역", "전국", "국제",
+})
+
+# Spanish (ES) & French (FR): '<Facility> de/du/d' <ProperName>' -> extract core proper-name stem
+_RE_ES_OTHER_STEM = re.compile(
+    r"\b(?:Estación|Central|Planta|Presa|Embalse|Puerto|Aeropuerto|Refinería|Laboratorio|Centro\s+de\s+Datos|Parque|Campus|Proyecto)\s+"
+    r"(?:del|de\s+la|de\s+los|de\s+las|de)\s+"
+    r"([A-ZÁÉÍÓÚÑ][A-Za-záéíóúñ\-]{2,20}(?:\s+[A-ZÁÉÍÓÚÑ][A-Za-záéíóúñ\-]{2,16})?)"
+)
+_RE_FR_OTHER_STEM = re.compile(
+    r"\b(?:Station|Centrale|Usine|Barrage|Réservoir|Port|Aéroport|Raffinerie|Laboratoire|Centre\s+de\s+Données|Parc|Campus|Projet)\s+"
+    r"(?:d'|de\s+la\s+|de\s+l'|du\s+|des\s+|de\s+)"
+    r"([A-ZÀÂÇÉÈÊËÎÏÔÙÛÜŸ][A-Za-zàâçéèêëîïôùûüÿ\-]{2,20}(?:\s+[A-ZÀÂÇÉÈÊËÎÏÔÙÛÜŸ][A-Za-zàâçéèêëîïôùûüÿ\-]{2,16})?)"
+)
+_ROMANCE_GENERIC_STEMS: frozenset[str] = frozenset({
+    "nacional", "central", "principal", "general", "emergencia", "datos", "información",
+    "servicios", "prueba", "piloto", "energía", "agua", "norte", "sur", "este", "oeste",
+    "nationale", "centrale", "principale", "générale", "urgence", "données", "information",
+    "services", "essai", "pilote", "énergie", "eau", "nord", "sud", "est", "ouest",
+})
 _RE_CN_LEADING_FUNC = re.compile(
     r"^(?:\d{2,4}年(?:\d{1,2}月)?(?:\d{1,2}日)?|位于|到达|来自|经过|通过|关于|针对|包括|涉及|新建|改建|扩建|建设|上述|以下|"
     r"在|至|到|从|由|向|对|与|和|及|或|为|是|有|将|把|被|按|经|以|于|的|了|着|过|等|该|本|此|其|各|某)+"
@@ -322,22 +383,30 @@ _CN_OTHER_STOPWORDS: frozenset[str] = frozenset({
     "官方网站", "工作站", "服务站", "监测点", "观测点", "采样点", "控制点", "测量点",
     "水文站", "雨量站", "水位站", "水情站", "气象站", "观测站", "监测站", "变电站", "水电站", "泵站", "电站", "测站", "基站",
     "水库", "水闸", "大坝", "枢纽", "库区", "灌区", "流域", "厂区", "园区", "基地", "片区", "标段", "工程", "项目",
+    "实验室", "数据中心", "研发中心", "研究中心", "指挥中心", "调度中心", "运营中心", "产业园", "工业园", "科技园", "物流园",
     "重点项目", "示范项目", "工程项目", "建设项目", "试点项目", "核心项目", "主要项目", "相关项目", "其他项目",
     "重点工程", "示范工程", "建设工程", "主体工程", "附属工程", "相关工程", "主要工程",
 })
 _CN_OTHER_GENERIC_PREFIXES: tuple[str, ...] = (
-    "重点", "关键", "核心", "主要", "全部", "所有", "相关", "其他", "其它",
-    "一般", "普通", "常规", "基本", "示范", "试点", "在建", "拟建", "原有",
-    "现有", "历史", "当前", "本次", "不同", "各类", "各个", "每个",
+    "重点", "重大", "关键", "核心", "主要", "全部", "所有", "相关", "其他", "其它",
+    "一般", "普通", "常规", "基本", "基础", "示范", "试点", "在建", "拟建", "原有",
+    "现有", "历史", "当前", "本次", "不同", "各类", "各个", "每个", "综合", "专业",
+    "国家", "省级", "市级", "县级", "全国", "全省", "全市", "地方", "区域", "国际",
+    "智能", "智慧", "数字", "现代", "绿色", "低碳", "生态", "环保", "安全", "应急",
+    "消防", "公共", "社会", "企业", "集团", "公司", "生产", "业务", "服务", "客户",
+    "用户", "数据", "信息", "网络", "技术", "研发", "测试", "实验", "试验", "标准",
+    "规范", "规划", "设计", "施工", "运行", "运维", "管理", "配套", "附属", "主体",
+    "总体", "整体", "临时", "备用", "污水", "垃圾", "回收", "中转", "快递",
     "火车", "高铁", "地铁", "公交", "汽车", "客运", "货运", "加油", "充电",
-    "收费", "官方", "门户", "垃圾", "回收", "中转", "快递", "终点", "起点", "始发",
+    "收费", "官方", "门户", "终点", "起点", "始发",
 )
 # Stems that are generic directional/ordinal modifiers rather than proper names;
 # keep the full compound (e.g. '上游监测点') instead of stripping down to '上游'.
 _CN_OTHER_GENERIC_STEMS: frozenset[str] = frozenset({
     "上游", "下游", "中游", "左岸", "右岸", "东岸", "西岸", "南岸", "北岸",
     "东区", "西区", "南区", "北区", "内部", "外部", "一期", "二期", "三期", "四期",
-    "一号", "二号", "三号", "四号", "主坝", "副坝", "前池", "尾水", "自动", "人工",
+    "第一", "第二", "第三", "第四", "一号", "二号", "三号", "四号",
+    "主坝", "副坝", "前池", "尾水", "自动", "人工", "高新", "经开", "自贸", "保税",
 })
 
 
@@ -486,7 +555,40 @@ class PrivacyDetector:
                 cand = m.group(1).strip()
                 if cand and cand not in _CN_OTHER_STOPWORDS:
                     _add("other", cand, "CN")
-            for m in _RE_EN_OTHER_NOUN.finditer(text):
+            # English: short code names (e.g. 'Station D') & proper-name stems (e.g. 'Hoover' from 'Hoover Dam')
+            for m in _RE_EN_OTHER_CODE.finditer(text):
                 _add("other", m.group(0), "global")
+            for m in _RE_EN_OTHER_STEM.finditer(text):
+                en_stem = m.group(1).strip()
+                words = [w.lower() for w in en_stem.split()]
+                if (
+                    en_stem
+                    and not all(w in _EN_OTHER_GENERIC_STEMS for w in words)
+                    and words[0] not in _EN_OTHER_GENERIC_STEMS
+                ):
+                    _add("other", en_stem, "EN")
+            # Japanese (JP) facility core stems
+            for m in _RE_JP_OTHER_COMPOUND.finditer(text):
+                jp_stem = m.group(1).strip()
+                if (
+                    jp_stem
+                    and jp_stem not in _JP_OTHER_GENERIC_STEMS
+                    and jp_stem not in _CN_OTHER_STOPWORDS
+                ):
+                    _add("other", jp_stem, "JP")
+            # Korean (KR) facility core stems
+            for m in _RE_KR_OTHER_COMPOUND.finditer(text):
+                kr_stem = m.group(1).strip()
+                if kr_stem and kr_stem not in _KR_OTHER_GENERIC_STEMS:
+                    _add("other", kr_stem, "KR")
+            # Spanish (ES) & French (FR) facility core stems
+            for m in _RE_ES_OTHER_STEM.finditer(text):
+                es_stem = m.group(1).strip()
+                if es_stem and es_stem.lower() not in _ROMANCE_GENERIC_STEMS:
+                    _add("other", es_stem, "ES")
+            for m in _RE_FR_OTHER_STEM.finditer(text):
+                fr_stem = m.group(1).strip()
+                if fr_stem and fr_stem.lower() not in _ROMANCE_GENERIC_STEMS:
+                    _add("other", fr_stem, "FR")
 
         return found
