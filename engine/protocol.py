@@ -120,11 +120,14 @@ class TaskConfig:
             output_dir = Path(output_str).expanduser().resolve()
         else:
             # Auto-increment default output directory so repeat runs never collide
-            # with existing folders or trigger the non-empty directory safety block.
+            # with existing folders or overwrite a previously saved sibling cloak_map.json.
             base_name = f"{source_dir.name}_masked"
             candidate = source_dir.parent / base_name
             counter = 2
-            while candidate.exists():
+            while (
+                candidate.exists()
+                or (source_dir.parent / f"{candidate.name}_cloak_map.json").exists()
+            ):
                 candidate = source_dir.parent / f"{base_name}_{counter}"
                 counter += 1
             output_dir = candidate

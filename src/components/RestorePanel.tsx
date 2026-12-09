@@ -35,8 +35,13 @@ export function RestorePanel({
       if (picked) {
         setMapPath(picked);
         if (!targetDir) {
-          const parent = picked.replace(/[\\/][^\\/]+$/, "");
-          setTargetDir(`${parent}_restored`);
+          if (picked.endsWith("_cloak_map.json")) {
+            const base = picked.slice(0, -"_cloak_map.json".length);
+            setTargetDir(`${base}_restored`);
+          } else {
+            const parent = picked.replace(/[\\/][^\\/]+$/, "");
+            setTargetDir(`${parent}_restored`);
+          }
         }
       }
     } catch (err) {
@@ -101,7 +106,7 @@ export function RestorePanel({
               disabled={running}
               value={mapPath}
               onChange={(e) => setMapPath(e.target.value)}
-              placeholder="/path/to/masked_dir/cloak_map.json"
+              placeholder="/path/to/masked_dir_cloak_map.json"
               className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:ring-indigo-950"
             />
             <button

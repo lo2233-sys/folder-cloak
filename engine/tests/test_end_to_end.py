@@ -587,3 +587,79 @@ def test_text_formats_xlsm_and_legacy_doc_conversion(tmp_path: Path) -> None:
     assert "星辰科技有限公司" in (restored_dir / "星辰科技_说明.md").read_text(encoding="utf-8")
     assert "张三丰" in (restored_dir / "星辰科技_清单.txt").read_bytes().decode("gb18030")
 
+
+def test_restore_sibling_map_never_copies_parent_dir_and_protects_saved_map(
+    tmp_path: Path,
+) -> None:
+    """Regression test for v0.5.2 self-review findings:
+    1. If a sibling *_cloak_map.json's masked dir is missing, restore MUST NOT fall back to parent dir.
+    2. If both masked dir and *_cloak_map.json are moved together, restore finds the sibling dir.
+    3. Auto-increment skips <src>_masked when <src>_masked_cloak_map.json exists even if dir was deleted.
+    """
+    import shutil
+
+    desktop_like = tmp_path / "Desktop"
+    desktop_like.mkdir()
+    (desktop_like / "unrelated_secret.txt").write_text("do not copy me", encoding="utf-8")
+
+    src_dir = desktop_like / "合同"
+    src_dir.mkdir()
+    (src_dir / "星辰科技.txt").write_text("星辰科技", encoding="utf-8")
+
+    cfg_path = tmp_path / "cfg.json"
+    cfg_path.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "rules": [{"find": "星辰科技", "replace": "公司甲"}],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    # First run creates 合同_masked and 合同_masked_cloak_map.json
+    rc, events, stderr = _run_cli("apply", "--config", str(cfg_path))
+    assert rc == 0, stderr
+    res1 = next(e for e in events if e["type"] == "result")["data"]
+    out1 = Path(res1["output_dir"])
+    map1 = Path(res1["map_path"])
+    assert out1.name == "合同_masked"
+    assert map1.name == "合同_masked_cloak_map.json"
+
+    # Case 2: Move both out1 and map1 together into a new folder -> restore still works via sibling inference
+    moved_parent = tmp_path / "MovedArchive"
+    moved_parent.mkdir()
+    moved_out = moved_parent / out1.name
+    moved_map = moved_parent / map1.name
+    shutil.move(str(out1), str(moved_out))
+    shutil.copy2(str(map1), str(moved_map))
+    # Delete original out1 (already moved) while keeping map1 on desktop_like
+
+    restored_moved = tmp_path / "restored_moved"
+    rc_mv, _, stderr_mv = _run_cli(
+        "restore", "--map", str(moved_map), "--target", str(restored_moved)
+    )
+    assert rc_mv == 0, f"restore after move failed: {stderr_mv}"
+    assert (restored_moved / "星辰科技.txt").exists()
+
+    # Case 1: Restore using orphaned map1 on desktop_like (where 合同_masked no longer exists)
+    # MUST fail cleanly and NEVER copy desktop_like/unrelated_secret.txt!
+    bad_restore_target = tmp_path / "should_not_copy_desktop"
+    rc_bad, events_bad, _ = _run_cli(
+        "restore", "--map", str(map1), "--target", str(bad_restore_target)
+    )
+    assert rc_bad != 0
+    assert any(e["type"] == "error" for e in events_bad)
+    assert not (bad_restore_target / "unrelated_secret.txt").exists()
+
+    # Case 3: Re-running apply with omitted output_dir while map1 still exists on desktop_like
+    # MUST auto-increment to 合同_masked_2 so map1 is never overwritten!
+    rc2, events2, stderr2 = _run_cli("apply", "--config", str(cfg_path))
+    assert rc2 == 0, stderr2
+    res2 = next(e for e in events2 if e["type"] == "result")["data"]
+    assert Path(res2["output_dir"]).name == "合同_masked_2"
+    assert Path(res2["map_path"]).name == "合同_masked_2_cloak_map.json"
+    assert map1.exists()
+
+

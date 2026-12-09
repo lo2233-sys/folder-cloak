@@ -54,7 +54,11 @@ export interface Messages {
   errPickSourceFirst: string;
   applyDoneTitle: string;
   applyDoneStats: string;
+  tableCellsMaskedStat: string;
+  outputShareReadyLabel: string;
   mapFileLabel: string;
+  mapOutsideNote: string;
+  preShareReviewTitle: string;
   openOutputDir: string;
 
   // PreviewTable
@@ -175,7 +179,11 @@ const zhCN: Messages = {
   applyDoneTitle: "脱敏完成，已安全输出至新目录",
   applyDoneStats:
     "处理文档 {processed} 份 · 修改 {modified} 份 · 清理元数据 {meta} 份 · 重命名路径 {renamed} 项",
+  tableCellsMaskedStat: " · 表格列脱敏 {count} 格",
+  outputShareReadyLabel: "输出目录（可直接打包外发）：",
   mapFileLabel: "映射表：",
+  mapOutsideNote: "（已保存在输出目录外，请留在本机勿外发）",
+  preShareReviewTitle: "外发前人工复核提醒（检测到 {count} 项 Excel 公式/扫描件残留风险）",
   openOutputDir: "打开输出目录",
 
   step3Title: "3. Dry-Run 扫描预览（取消勾选可排除误报项）",
@@ -296,7 +304,11 @@ const en: Messages = {
   applyDoneTitle: "Redaction complete — saved safely to output folder",
   applyDoneStats:
     "Processed {processed} · Modified {modified} · Metadata cleared {meta} · Renamed {renamed}",
+  tableCellsMaskedStat: " · Table cells masked {count}",
+  outputShareReadyLabel: "Output folder (safe to share): ",
   mapFileLabel: "Mapping file: ",
+  mapOutsideNote: " (stored outside output folder — keep local, do not share)",
+  preShareReviewTitle: "Pre-share review required ({count} Excel formula / scanned PDF warnings)",
   openOutputDir: "Open Output Folder",
 
   step3Title: "3. Dry-Run Preview (uncheck items to exclude false positives)",
@@ -405,6 +417,10 @@ const ja: Messages = {
   step3Title: "3. Dry-Run プレビュー（誤検知はチェックを外して除外）",
   restoreTitle: "マップからワンクリック復元",
   btnStartRestore: "復元を開始",
+  tableCellsMaskedStat: " · テーブル列マスク {count} セル",
+  outputShareReadyLabel: "出力フォルダ（そのまま共有可能）：",
+  mapOutsideNote: "（出力フォルダ外に保存済み・ローカル保管専用）",
+  preShareReviewTitle: "共有前の手動確認（Excel数式・スキャンPDF警告 {count} 件）",
   openOutputDir: "出力フォルダを開く",
   openDirBtn: "フォルダを開く",
   settingsTitle: "設定",
@@ -467,6 +483,10 @@ const ko: Messages = {
   step3Title: "3. Dry-Run 미리보기 (오탐 항목은 체크 해제)",
   restoreTitle: "매핑 파일로 원클릭 복원",
   btnStartRestore: "복원 시작",
+  tableCellsMaskedStat: " · 표 열 마스킹 {count}셀",
+  outputShareReadyLabel: "출력 폴더(바로 공유 가능): ",
+  mapOutsideNote: " (출력 폴더 외부에 저장됨 · 로컬 보관 전용)",
+  preShareReviewTitle: "공유 전 수동 확인 필요 (Excel 수식/스캔 PDF 경고 {count}건)",
   openOutputDir: "출력 폴더 열기",
   openDirBtn: "폴더 열기",
   settingsTitle: "설정",
@@ -529,6 +549,10 @@ const es: Messages = {
   step3Title: "3. Vista previa (desmarca falsos positivos)",
   restoreTitle: "Restaurar en un clic",
   btnStartRestore: "Iniciar restauración",
+  tableCellsMaskedStat: " · Celdas enmascaradas {count}",
+  outputShareReadyLabel: "Carpeta de salida (lista para compartir): ",
+  mapOutsideNote: " (guardado fuera de la carpeta — conservar en local)",
+  preShareReviewTitle: "Revisión antes de compartir ({count} avisos de fórmulas Excel / PDF escaneado)",
   openOutputDir: "Abrir carpeta de salida",
   openDirBtn: "Abrir carpeta",
   settingsTitle: "Ajustes",
@@ -591,6 +615,10 @@ const fr: Messages = {
   step3Title: "3. Aperçu (décochez les faux positifs)",
   restoreTitle: "Restauration en un clic",
   btnStartRestore: "Lancer la restauration",
+  tableCellsMaskedStat: " · Cellules masquées {count}",
+  outputShareReadyLabel: "Dossier de sortie (prêt à partager) : ",
+  mapOutsideNote: " (enregistré hors du dossier — à conserver en local)",
+  preShareReviewTitle: "Vérification avant partage ({count} alertes formules Excel / PDF scanné)",
   openOutputDir: "Ouvrir le dossier de sortie",
   openDirBtn: "Ouvrir le dossier",
   settingsTitle: "Paramètres",

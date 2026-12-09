@@ -124,6 +124,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
     for idx, f_path in enumerate(all_files, start=1):
         rel = _rel_posix(f_path, out_root)
         ext = f_path.suffix.lower()
+        file_was_modified = False
 
         # Apply table column strategies first for large Excel files
         if ext in {".xlsx", ".xlsm"} and rel in col_strategies_by_file:
@@ -137,7 +138,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                 )
                 table_cells_masked += masked_cnt
                 if masked_cnt > 0:
-                    files_modified_count += 1
+                    file_was_modified = True
                 for w in col_warnings:
                     w_with_path = {"path": rel, **w}
                     warnings_summary.append(w_with_path)
@@ -170,7 +171,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                 if res is not None:
                     merge_counts(content_hits_total, res.hits)
                     if res.modified:
-                        files_modified_count += 1
+                        file_was_modified = True
                     if res.metadata_cleared:
                         metadata_cleared_count += 1
                     file_stats[rel] = {
@@ -204,6 +205,9 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                     message=warn["message"],
                     path=rel,
                 )
+
+        if file_was_modified:
+            files_modified_count += 1
 
         emit_progress("content", idx, total_docs, path=rel, message="处理文档内容与元数据")
 
@@ -389,27 +393,50 @@ def restore_task(
     # Determine whether target_dir already holds the masked files or is a fresh destination.
     target_has_files = resolved_target.exists() and any(resolved_target.iterdir())
     if not target_has_files:
-        # Prefer recorded output_dir (sibling cloak_map.json layout); fallback to map parent for legacy maps
+        masked_src: Path | None = None
         recorded_out = map_data.get("output_dir")
-        if recorded_out and Path(recorded_out).exists():
-            masked_src = Path(recorded_out)
-        else:
-            masked_src = resolved_map.parent
+        if recorded_out:
+            rec_path = Path(recorded_out).expanduser().resolve()
+            if rec_path.exists() and rec_path.is_dir():
+                masked_src = rec_path
 
-        if not masked_src.exists():
+        sibling_suffix = f"_{CLOAK_MAP_FILENAME}"
+        if masked_src is None:
+            if resolved_map.name.endswith(sibling_suffix):
+                # Sibling layout: <masked_dir>_cloak_map.json -> <masked_dir>
+                # NEVER fall back to resolved_map.parent (could be Desktop / Documents!)
+                inferred_dir = resolved_map.parent / resolved_map.name[: -len(sibling_suffix)]
+                if inferred_dir.exists() and inferred_dir.is_dir():
+                    masked_src = inferred_dir
+            elif resolved_map.name == CLOAK_MAP_FILENAME:
+                # Legacy in-folder layout: <masked_dir>/cloak_map.json
+                masked_src = resolved_map.parent
+
+        if masked_src is None or not masked_src.exists():
             raise FileNotFoundError(
-                f"Masked directory not found to restore from: {masked_src}"
+                "未找到对应的脱敏目录，请将脱敏文件夹放在映射文件同级目录，或在还原目标中直接选择已有的脱敏文件夹。"
             )
+
+        masked_src_resolved = masked_src.resolve()
+        if (
+            masked_src_resolved == resolved_target
+            or masked_src_resolved in resolved_target.parents
+            or resolved_target in masked_src_resolved.parents
+        ):
+            raise ValueError(
+                "安全拦截：还原目标目录不能与脱敏源目录相同或存在包含关系。"
+            )
+
         if resolved_target.exists():
             resolved_target.rmdir()
         emit_progress(
             "copy",
             0,
             1,
-            path=str(masked_src),
+            path=str(masked_src_resolved),
             message="正在复制脱敏目录到还原目标目录",
         )
-        shutil.copytree(masked_src, resolved_target)
+        shutil.copytree(masked_src_resolved, resolved_target)
         emit_progress(
             "copy",
             1,

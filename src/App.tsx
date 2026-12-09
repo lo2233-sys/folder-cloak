@@ -597,16 +597,21 @@ export default function App() {
                             renamed: applyResult.stats.items_renamed,
                           })}
                           {(applyResult.stats.table_cells_masked ?? 0) > 0
-                            ? ` · 表格列脱敏 ${applyResult.stats.table_cells_masked?.toLocaleString()} 格`
+                            ? formatMsg(t.tableCellsMaskedStat, {
+                                count:
+                                  applyResult.stats.table_cells_masked?.toLocaleString() ??
+                                  0,
+                              })
                             : ""}
                         </p>
                         <p className="mt-1.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
-                          输出目录（可直接打包外发）：{applyResult.output_dir}
+                          {t.outputShareReadyLabel}
+                          {applyResult.output_dir}
                         </p>
                         <p className="mt-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
                           {t.mapFileLabel}
                           {applyResult.map_path}
-                          （已保存在输出目录外，请留在本机勿外发）
+                          {t.mapOutsideNote}
                         </p>
                       </div>
                     </div>
@@ -624,7 +629,9 @@ export default function App() {
                     <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
                       <div className="flex items-center gap-1.5 font-semibold text-amber-950 dark:text-amber-100">
                         <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                        外发前人工复核提醒（检测到 {preShareWarnings.length} 项 Excel 公式/扫描件残留风险）
+                        {formatMsg(t.preShareReviewTitle, {
+                          count: preShareWarnings.length,
+                        })}
                       </div>
                       <ul className="mt-2 max-h-36 list-disc space-y-1 overflow-y-auto pl-5 text-[11px] text-amber-800 dark:text-amber-300">
                         {preShareWarnings.map((w, idx) => (
