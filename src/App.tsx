@@ -546,7 +546,12 @@ export default function App() {
               options={options}
               disabled={running}
               onRulesChange={setRules}
-              onOptionsChange={setOptions}
+              onOptionsChange={(nextOpts) => {
+                setOptions(nextOpts);
+                if (nextOpts.replace_content !== options.replace_content) {
+                  setScanResult(null);
+                }
+              }}
               onError={setErrorMessage}
             />
 

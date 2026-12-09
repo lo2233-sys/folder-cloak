@@ -126,6 +126,12 @@ def _extract_document_text_for_auto_detect(
                 if rt.endswith("/comments") or rt.endswith("/footnotes") or rt.endswith("/endnotes"):
                     tp = getattr(rel, "target_part", None)
                     root = getattr(tp, "_element", None)
+                    if root is None and tp is not None and getattr(tp, "blob", None):
+                        try:
+                            from lxml import etree
+                            root = etree.fromstring(tp.blob)
+                        except Exception:
+                            root = None
                     if root is not None:
                         for p_el in root.findall(f".//{w_p}"):
                             txt = "".join(t.text or "" for t in p_el.findall(f".//{w_t}"))

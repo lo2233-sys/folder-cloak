@@ -158,7 +158,13 @@ def _process_notes_and_comments(
     dry_run: bool,
     total_hits: dict[str, int],
 ) -> bool:
-    """Replace sensitive text in Word comments, footnotes, and endnotes, and sanitize comment authors."""
+    """Replace sensitive text in Word comments, footnotes, and endnotes, and sanitize comment authors.
+
+    Handles both XmlPart (`_element`) and generic Part (`blob`/`_blob`) objects — in python-docx,
+    word/footnotes.xml and word/endnotes.xml are loaded as generic Parts without `_element`.
+    """
+    from lxml import etree
+
     modified = False
     rels = getattr(doc.part, "rels", None)
     if not rels:
@@ -172,16 +178,27 @@ def _process_notes_and_comments(
         target_part = getattr(rel, "target_part", None)
         if target_part is None:
             continue
+
         root = getattr(target_part, "_element", None)
+        parsed_from_blob = False
         if root is None:
-            continue
+            raw_blob = getattr(target_part, "blob", None)
+            if not raw_blob:
+                continue
+            try:
+                root = etree.fromstring(raw_blob)
+                parsed_from_blob = True
+            except Exception:
+                continue
+
+        part_modified = False
 
         # 1. Replace text inside paragraphs
         if options.replace_content and engine.has_rules:
             for p_elem in root.findall(f".//{_W_P}"):
                 counts, changed = _replace_xml_paragraph(p_elem, engine, dry_run)
                 merge_counts(total_hits, counts)
-                modified = modified or changed
+                part_modified = part_modified or changed
 
         # 2. Replace or clear comment author / initials attributes
         if is_comments:
@@ -196,11 +213,21 @@ def _process_notes_and_comments(
                             merge_counts(total_hits, counts)
                             if not dry_run and new_val != val:
                                 comment_elem.set(attr, new_val)
-                                modified = True
+                                part_modified = True
                     if options.clear_metadata and not dry_run:
                         if comment_elem.get(attr):
                             comment_elem.set(attr, "")
-                            modified = True
+                            part_modified = True
+
+        if part_modified:
+            modified = True
+            if parsed_from_blob and not dry_run:
+                target_part._blob = etree.tostring(
+                    root,
+                    xml_declaration=True,
+                    encoding="UTF-8",
+                    standalone=True,
+                )
     return modified
 
 

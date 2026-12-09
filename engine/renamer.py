@@ -10,10 +10,14 @@ from pathlib import Path
 from typing import Any
 
 from engine.handlers import (
+    LEGACY_OFFICE_EXTENSIONS,
     REVERSIBLE_CONTENT_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
+    convert_legacy_office_file,
     process_document,
 )
+from engine.handlers.legacy_converter import LEGACY_OFFICE_MAP
+from engine.privacy_detector import PrivacyDetector
 from engine.protocol import (
     ReplacementRule,
     TaskConfig,
@@ -24,6 +28,7 @@ from engine.protocol import (
 from engine.rules import ReplacementEngine, merge_counts
 from engine.scanner import (
     CLOAK_MAP_FILENAME,
+    _extract_document_text_for_auto_detect,
     _is_excluded,
     _rel_posix,
     is_cloak_map_file,
@@ -165,6 +170,61 @@ def _auto_enrich_config_if_needed(config: TaskConfig) -> tuple[list[ReplacementR
     return rules, table_strategies
 
 
+def _detect_preexisting_replacements(
+    file_path: Path, rules: list[ReplacementRule]
+) -> set[str]:
+    """Record replacement strings that already existed in the original document before redaction.
+
+    Prevents reverse-restore from corrupting pre-existing words (e.g. 'PUBLIC' already in doc).
+    """
+    candidates = {r.replace for r in rules if r.replace}
+    if not candidates:
+        return set()
+
+    ext = file_path.suffix.lower()
+    chunks: list[str] = []
+    try:
+        if ext in {".xlsx", ".xlsm"}:
+            import openpyxl
+
+            wb = openpyxl.load_workbook(str(file_path), read_only=True, data_only=False)
+            try:
+                for ws in wb.worksheets:
+                    chunks.append(ws.title)
+                    for row in ws.iter_rows(values_only=True):
+                        for val in row:
+                            if isinstance(val, str) and val:
+                                chunks.append(val)
+            finally:
+                wb.close()
+        else:
+            chunks, _ = _extract_document_text_for_auto_detect(file_path)
+    except Exception:
+        return set()
+
+    if not chunks:
+        return set()
+    combined = "\n".join(chunks)
+    combined_lower = combined.lower()
+    blocked: set[str] = {rep for rep in candidates if rep.lower() in combined_lower}
+
+    # Also block case-insensitive rules if the original document actually contains
+    # a case-variant of r.find (e.g. 'orchid' when r.find == 'ORCHID'), because
+    # reversing 'PUBLIC' -> 'ORCHID' would corrupt 'orchid' into 'ORCHID'.
+    import re
+
+    for r in rules:
+        if not r.replace or r.replace in blocked or r.case_sensitive or not r.find:
+            continue
+        if r.find.lower() == r.find.upper():
+            continue
+        for m in re.finditer(re.escape(r.find), combined, flags=re.IGNORECASE):
+            if m.group(0) != r.find:
+                blocked.add(r.replace)
+                break
+    return blocked
+
+
 def apply_task(config: TaskConfig) -> dict[str, Any]:
     """Copy source_dir -> output_dir, sanitize documents, rename bottom-up, write sibling cloak_map.json."""
     map_path = _validate_output_dir(config.source_dir, config.output_dir)
@@ -224,7 +284,19 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                 continue
             f_path = base / f
             rel = _rel_posix(f_path, out_root)
-            if not _is_excluded(rel, config.exclude_paths):
+            if _is_excluded(rel, config.exclude_paths):
+                warn = {
+                    "code": "excluded_file_unmodified",
+                    "message": "该文件已取消勾选，未执行任何脱敏处理但仍保留在输出目录中，外发前请人工复核或移除",
+                    "path": rel,
+                }
+                warnings_summary.append(warn)
+                emit_warning(
+                    code="excluded_file_unmodified",
+                    message=warn["message"],
+                    path=rel,
+                )
+            else:
                 all_files.append(f_path)
 
     content_hits_total: dict[str, int] = {}
@@ -233,6 +305,9 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
     file_stats: dict[str, dict[str, Any]] = {}
     # Track exact relative paths (pre-rename) whose text content was modified for scoped restore
     content_modified_pre_rename: set[str] = set()
+    # Track replacement strings that already existed in source docs (prevents destructive restore)
+    reverse_collisions: set[str] = set()
+    existing_rule_finds: set[str] = {r.find for r in effective_rules}
 
     # Group per-file table column strategies (strictly isolated from global rules)
     col_strategies_by_file: dict[str, list[dict[str, Any]]] = {}
@@ -250,21 +325,144 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
         file_was_modified = False
         effective_rel_after_conv = rel
 
+        # Warn explicitly when an unsupported file (e.g. .zip, .rar, .eml) is copied untouched
+        if ext not in SUPPORTED_EXTENSIONS:
+            warn = {
+                "code": "unsupported_file_unscanned",
+                "message": f"不支持的文件格式（{ext or '无扩展名'}），未扫描或脱敏其内部内容（已原样复制到输出目录），外发前请人工复核",
+                "path": rel,
+            }
+            warnings_summary.append(warn)
+            emit_warning(
+                code="unsupported_file_unscanned",
+                message=warn["message"],
+                path=rel,
+            )
+            emit_progress("content", idx, total_docs, path=rel, message="跳过不支持的格式")
+            continue
+
+        # Convert legacy Office (.doc/.xls/.ppt/.wps/.et/.dps) BEFORE auto-detect & redaction
+        # so smart privacy detection also covers converted legacy documents!
+        if ext in LEGACY_OFFICE_EXTENSIONS and (opts.replace_content or opts.clear_metadata):
+            target_ext = LEGACY_OFFICE_MAP[ext]
+            converted_path, backend = convert_legacy_office_file(f_path)
+            if converted_path is None:
+                warn = {
+                    "code": "legacy_office_converter_missing",
+                    "message": (
+                        f"无法自动转换旧版 {ext} 文档（未检测到可用的 LibreOffice / Office 转换器），"
+                        "已跳过正文处理，建议安装 LibreOffice 或手动另存为新版格式"
+                    ),
+                    "path": rel,
+                }
+                warnings_summary.append(warn)
+                emit_warning(
+                    code="legacy_office_converter_missing",
+                    message=warn["message"],
+                    path=rel,
+                )
+                emit_progress("content", idx, total_docs, path=rel, message="跳过无法转换的旧版文档")
+                continue
+
+            orig_legacy_path = f_path
+            if orig_legacy_path.exists() and orig_legacy_path != converted_path:
+                orig_legacy_path.unlink(missing_ok=True)
+            f_path = converted_path
+            ext = f_path.suffix.lower()
+            effective_rel_after_conv = _rel_posix(f_path, out_root)
+            file_was_modified = True
+            renamed_note = (
+                f"（因存在同名 {target_ext}，已安全另存为 {converted_path.name}）"
+                if converted_path.name != orig_legacy_path.with_suffix(target_ext).name
+                else ""
+            )
+            conv_warn = {
+                "code": "legacy_office_converted",
+                "message": (
+                    f"已通过 {backend} 自动将旧版 {orig_legacy_path.suffix.lower()} 转为 "
+                    f"{target_ext}{renamed_note} 并完成正文脱敏"
+                ),
+                "path": rel,
+            }
+            warnings_summary.append(conv_warn)
+            emit_warning(
+                code="legacy_office_converted",
+                message=conv_warn["message"],
+                path=rel,
+            )
+
+            # Run offline PrivacyDetector / Excel profiler on the freshly converted file
+            if opts.auto_detect and opts.replace_content:
+                detector = PrivacyDetector(
+                    enabled_types=opts.auto_detect_types,
+                    whitelist=opts.whitelist,
+                )
+                detected_chunks: list[str] = []
+                if ext in {".xlsx", ".xlsm"}:
+                    from engine.table_profiler import profile_workbook
+
+                    try:
+                        col_profiles, free_chunks = profile_workbook(
+                            f_path,
+                            effective_rel_after_conv,
+                            enabled_types=set(opts.auto_detect_types),
+                            whitelist=opts.whitelist,
+                        )
+                        for cp in col_profiles:
+                            cp_dict = cp.to_dict()
+                            col_strategies_by_file.setdefault(
+                                effective_rel_after_conv, []
+                            ).append(
+                                {
+                                    "path": cp_dict["path"],
+                                    "sheet": cp_dict["sheet"],
+                                    "col_index": cp_dict["col_index"],
+                                    "entity_type": cp_dict["entity_type"],
+                                    "strategy": cp_dict.get("default_strategy", "partial_mask"),
+                                }
+                            )
+                        detected_chunks.extend(free_chunks)
+                    except Exception:
+                        pass
+                else:
+                    chunks, _ = _extract_document_text_for_auto_detect(f_path)
+                    detected_chunks.extend(chunks)
+
+                rules_added = False
+                for chunk in detected_chunks:
+                    for ent in detector.extract(chunk):
+                        if ent.value and ent.value not in existing_rule_finds:
+                            effective_rules.append(
+                                ReplacementRule(
+                                    find=ent.value,
+                                    replace=ent.suggested_mask,
+                                    case_sensitive=False,
+                                )
+                            )
+                            existing_rule_finds.add(ent.value)
+                            rules_added = True
+                if rules_added:
+                    engine = ReplacementEngine(effective_rules)
+
+        # Record any replacement strings that already existed in this reversible file before redaction
+        if ext in REVERSIBLE_CONTENT_EXTENSIONS and opts.replace_content and engine.has_rules:
+            reverse_collisions.update(_detect_preexisting_replacements(f_path, effective_rules))
+
         # Apply table column strategies first for large Excel files
-        if ext in {".xlsx", ".xlsm"} and rel in col_strategies_by_file:
+        if ext in {".xlsx", ".xlsm"} and effective_rel_after_conv in col_strategies_by_file:
             from engine.table_profiler import apply_workbook_column_strategies
 
             try:
                 masked_cnt, col_warnings = apply_workbook_column_strategies(
                     f_path,
-                    col_strategies_by_file[rel],
+                    col_strategies_by_file[effective_rel_after_conv],
                     consistent_code_maps,
                     whitelist=opts.whitelist,
                 )
                 table_cells_masked += masked_cnt
                 if masked_cnt > 0:
                     file_was_modified = True
-                    content_modified_pre_rename.add(rel)
+                    content_modified_pre_rename.add(effective_rel_after_conv)
                 for w in col_warnings:
                     w_with_path = {"path": rel, **w}
                     warnings_summary.append(w_with_path)
@@ -453,6 +651,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
         "rename_operations": rename_operations,
         "path_mappings": final_path_mappings,
         "modified_files": sorted(content_modified_pre_rename),
+        "reverse_collisions": sorted(reverse_collisions),
         "exclude_paths": sorted(config.exclude_paths),
         "stats": {
             "files_processed": total_docs,
@@ -693,8 +892,11 @@ def restore_task(
                     )
 
     if restore_content and options_raw.get("replace_content", True) and forward_rules:
+        recorded_collisions: set[str] = set(map_data.get("reverse_collisions", []) or [])
         fwd_engine = ReplacementEngine(forward_rules)
-        _ambiguous, ambig_warnings = fwd_engine.find_reverse_ambiguities()
+        _ambiguous, ambig_warnings = fwd_engine.find_reverse_ambiguities(
+            extra_blocked_replacements=recorded_collisions
+        )
         for msg in ambig_warnings:
             warn = {
                 "code": "restore_ambiguous_rule",
@@ -704,7 +906,10 @@ def restore_task(
             warnings_summary.append(warn)
             emit_warning(code="restore_ambiguous_rule", message=msg, path="")
 
-        reverse_engine = fwd_engine.build_reverse_engine(skip_ambiguous=True)
+        reverse_engine = fwd_engine.build_reverse_engine(
+            skip_ambiguous=True,
+            extra_blocked_replacements=recorded_collisions,
+        )
         restore_opts = TaskOptions(
             rename_files=False,
             rename_dirs=False,

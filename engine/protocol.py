@@ -190,7 +190,7 @@ class TaskConfig:
                 )
             )
 
-        exclude_raw = raw.get("exclude_paths", []) or []
+        exclude_raw = raw.get("exclude_paths") or opts_raw.get("exclude_paths") or []
         exclude_paths = {
             Path(p).as_posix().lstrip("./") for p in exclude_raw if str(p).strip()
         }

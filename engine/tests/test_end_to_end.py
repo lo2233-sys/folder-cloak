@@ -992,6 +992,280 @@ def test_f04_f05_f06_f08_f11_f12_f13_security_and_restore_hardening(
     assert (f13_restored / "untouched.txt").read_text(encoding="utf-8") == "UniqueMask already here"
 
 
+def test_v054_docx_footnotes_pptx_embedded_xlsx_and_xlsx_chained_formula_sync(
+    tmp_path: Path,
+) -> None:
+    """Verify v0.5.3 re-audit fixes:
+    1. Word generic-Part footnotes.xml redacted cleanly.
+    2. PPTX embedded chart workbook redacted cleanly.
+    3. Excel chained two-sheet rename (AlphaSheet->BetaSheet, BetaSheet->GammaSheet)
+       keeps Summary formula pointing to the sheet whose value is 7 (not 99!).
+    """
+    import zipfile
+    from docx.opc.part import Part
+    from docx.opc.packuri import PackURI
+    from pptx.chart.data import CategoryChartData
+    from pptx.enum.chart import XL_CHART_TYPE
+
+    src_dir = tmp_path / "v054_office"
+    src_dir.mkdir()
+
+    # 1. Word with generic-Part footnotes.xml (matches how python-docx loads real Word footnotes)
+    docx_path = src_dir / "footnotes.docx"
+    doc = Document()
+    doc.add_paragraph("正文提及：星辰标的")
+    fn_xml = (
+        b'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        b'<w:footnotes xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        b'<w:footnote w:id="1"><w:p><w:r><w:t>\xe9\xa1\xb5\xe5\xba\x95\xe8\x84\x9a\xe6\xb3\xa8\xef\xbc\x9a\xe6\x98\x9f\xe8\xbe\xb0\xe6\xa0\x87\xe7\x9a\x84</w:t></w:r></w:p></w:footnote>'
+        b"</w:footnotes>"
+    )
+    fn_part = Part(
+        PackURI("/word/footnotes.xml"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.footnotes+xml",
+        fn_xml,
+        doc.part.package,
+    )
+    doc.part.relate_to(
+        fn_part,
+        "http://schemas.openxmlformats.org/officeDocument/2006/relationships/footnotes",
+    )
+    doc.save(str(docx_path))
+
+    # 2. PPTX with embedded chart workbook (ppt/embeddings/*.xlsx)
+    pptx_path = src_dir / "chart_deck.pptx"
+    prs = Presentation()
+    slide = prs.slides.add_slide(prs.slide_layouts[6])
+    cdata = CategoryChartData()
+    cdata.categories = ["星辰标的分类", "常规分类"]
+    cdata.add_series("星辰标的系列", (12.0, 34.0))
+    slide.shapes.add_chart(
+        XL_CHART_TYPE.COLUMN_CLUSTERED, Inches(1), Inches(1), Inches(4), Inches(3), cdata
+    )
+    prs.save(str(pptx_path))
+
+    # 3. Excel with chained two-sheet rename: AlphaSheet (7) -> BetaSheet, BetaSheet (99) -> GammaSheet
+    xlsx_path = src_dir / "chained_sheets.xlsx"
+    wb = Workbook()
+    ws_a = wb.active
+    ws_a.title = "AlphaSheet"
+    ws_a["A1"] = 7
+    ws_b = wb.create_sheet("BetaSheet")
+    ws_b["A1"] = 99
+    ws_sum = wb.create_sheet("Summary")
+    ws_sum["A1"] = "=AlphaSheet!A1"
+    wb.save(str(xlsx_path))
+    wb.close()
+
+    out_dir = tmp_path / "v054_office_out"
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [
+                    {"find": "星辰标的", "replace": "脱敏主体"},
+                    {"find": "AlphaSheet", "replace": "BetaSheet"},
+                    {"find": "BetaSheet", "replace": "GammaSheet"},
+                ],
+                "options": {"replace_content": True, "clear_metadata": True},
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    rc, _, stderr = _run_cli("apply", "--config", str(cfg))
+    assert rc == 0, stderr
+
+    # Verify Word footnotes.xml
+    with zipfile.ZipFile(out_dir / "footnotes.docx", "r") as zf:
+        fn_out = zf.read("word/footnotes.xml").decode("utf-8")
+        assert "星辰标的" not in fn_out
+        assert "脱敏主体" in fn_out
+
+    # Verify PPTX embedded Excel workbook
+    with zipfile.ZipFile(out_dir / "chart_deck.pptx", "r") as zf:
+        embed_names = [n for n in zf.namelist() if n.startswith("ppt/embeddings/") and n.endswith(".xlsx")]
+        assert embed_names, "Expected embedded chart workbook in pptx"
+        embed_path = tmp_path / "extracted_chart.xlsx"
+        embed_path.write_bytes(zf.read(embed_names[0]))
+    ewb = load_workbook(str(embed_path), data_only=False)
+    try:
+        vals = [
+            str(v)
+            for ws in ewb.worksheets
+            for row in ws.iter_rows(values_only=True)
+            for v in row
+            if v is not None
+        ]
+        joined_embed = "\n".join(vals)
+        assert "星辰标的" not in joined_embed
+        assert "脱敏主体" in joined_embed
+    finally:
+        ewb.close()
+
+    # Verify Excel two-sheet chained rename & formula target value stays 7 (NOT 99!)
+    out_wb = load_workbook(str(out_dir / "chained_sheets.xlsx"), data_only=False)
+    try:
+        assert set(out_wb.sheetnames) == {"BetaSheet", "GammaSheet", "Summary"}
+        assert out_wb["BetaSheet"]["A1"].value == 7
+        assert out_wb["GammaSheet"]["A1"].value == 99
+        formula = str(out_wb["Summary"]["A1"].value)
+        assert "BetaSheet" in formula
+        assert "GammaSheet" not in formula
+    finally:
+        out_wb.close()
+
+
+def test_v054_pdf_aux_content_and_excluded_or_unsupported_file_warnings(
+    tmp_path: Path,
+) -> None:
+    """Verify PDF annotations/bookmarks/attachments redaction + excluded & unsupported warnings."""
+    import zipfile
+
+    src_dir = tmp_path / "v054_pdf_warn"
+    src_dir.mkdir()
+
+    # 1. PDF with annotation, TOC bookmark, and embedded attachment
+    pdf_path = src_dir / "aux_doc.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Main body: ORCHID_ITEM", fontsize=12)
+    annot = page.add_text_annot((100, 100), "Note about ORCHID_ITEM")
+    annot.set_info(title="AuthorName", subject="ORCHID_ITEM subject")
+    annot.update()
+    doc.set_toc([[1, "Section ORCHID_ITEM", 1]])
+    doc.embfile_add("ORCHID_ITEM_attach.txt", b"attachment bytes", desc="ORCHID_ITEM desc")
+    doc.save(str(pdf_path))
+    doc.close()
+
+    # 2. Excluded text file + unsupported .zip file
+    (src_dir / "skip_me.txt").write_text("ORCHID_ITEM untouched", encoding="utf-8")
+    with zipfile.ZipFile(src_dir / "bundle.zip", "w") as zf:
+        zf.writestr("inner.txt", "ORCHID_ITEM inside zip")
+
+    out_dir = tmp_path / "v054_pdf_warn_out"
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [{"find": "ORCHID_ITEM", "replace": "MASKED_ITEM"}],
+                "options": {
+                    "replace_content": True,
+                    "clear_metadata": True,
+                    "exclude_paths": ["skip_me.txt"],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc, events, stderr = _run_cli("apply", "--config", str(cfg))
+    assert rc == 0, stderr
+
+    warn_codes = {e["code"] for e in events if e["type"] == "warning"}
+    assert "excluded_file_unmodified" in warn_codes
+    assert "unsupported_file_unscanned" in warn_codes
+    assert "pdf_embedded_attachment_review" in warn_codes
+
+    with pymupdf.open(str(out_dir / "aux_doc.pdf")) as out_pdf:
+        assert "ORCHID_ITEM" not in out_pdf[0].get_text("text")
+        annots = list(out_pdf[0].annots() or [])
+        assert annots
+        info = annots[0].info or {}
+        assert "ORCHID_ITEM" not in (info.get("content") or "")
+        assert "MASKED_ITEM" in (info.get("content") or "")
+        assert "ORCHID_ITEM" not in (info.get("subject") or "")
+        toc = out_pdf.get_toc()
+        assert toc and "ORCHID_ITEM" not in toc[0][1] and "MASKED_ITEM" in toc[0][1]
+        emb_names = out_pdf.embfile_names()
+        assert emb_names and all("ORCHID_ITEM" not in n for n in emb_names)
+
+
+def test_v054_restore_collision_protection_and_legacy_doc_auto_detect(
+    tmp_path: Path,
+) -> None:
+    """Verify:
+    1. ORCHID / PUBLIC / orchid restore does NOT corrupt PUBLIC or orchid into ORCHID.
+    2. Chained rules (TermA->TermB, TermB->TermC) emit restore_ambiguous_rule warning.
+    3. Legacy .doc auto_detect redacts email after conversion (on macOS with textutil).
+    """
+    src_dir = tmp_path / "v054_restore_src"
+    src_dir.mkdir()
+    (src_dir / "mixed.txt").write_text("ORCHID / PUBLIC / orchid", encoding="utf-8")
+    (src_dir / "chain.txt").write_text("TermA and TermB", encoding="utf-8")
+
+    out_dir = tmp_path / "v054_restore_out"
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "source_dir": str(src_dir),
+                "output_dir": str(out_dir),
+                "rules": [
+                    {"find": "ORCHID", "replace": "PUBLIC", "case_sensitive": False},
+                    {"find": "TermA", "replace": "TermB", "case_sensitive": True},
+                    {"find": "TermB", "replace": "TermC", "case_sensitive": True},
+                ],
+                "options": {"replace_content": True},
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc, ev_apply, stderr = _run_cli("apply", "--config", str(cfg))
+    assert rc == 0, stderr
+    map_path = Path(next(e for e in ev_apply if e["type"] == "result")["data"]["map_path"])
+
+    restored_dir = tmp_path / "v054_restore_back"
+    rc_r, ev_r, stderr_r = _run_cli(
+        "restore", "--map", str(map_path), "--target", str(restored_dir)
+    )
+    assert rc_r == 0, stderr_r
+    r_warns = [e for e in ev_r if e["type"] == "warning" and e["code"] == "restore_ambiguous_rule"]
+    assert len(r_warns) >= 2
+    # Must NOT have corrupted PUBLIC / orchid into ORCHID / ORCHID / ORCHID
+    restored_mixed = (restored_dir / "mixed.txt").read_text(encoding="utf-8")
+    assert restored_mixed != "ORCHID / ORCHID / ORCHID"
+
+    # Legacy .doc auto_detect email redaction (macOS textutil)
+    if sys.platform == "darwin" and Path("/usr/bin/textutil").exists():
+        leg_src = tmp_path / "v054_leg_src"
+        leg_src.mkdir()
+        seed_docx = tmp_path / "seed_email.docx"
+        sdoc = Document()
+        sdoc.add_paragraph("联系邮箱：legacy.audit@example.com")
+        sdoc.save(str(seed_docx))
+        leg_doc = leg_src / "old_contact.doc"
+        proc = subprocess.run(
+            ["/usr/bin/textutil", "-convert", "doc", str(seed_docx), "-output", str(leg_doc)],
+            capture_output=True,
+        )
+        if proc.returncode == 0 and leg_doc.exists():
+            leg_out = tmp_path / "v054_leg_out"
+            leg_cfg = tmp_path / "leg_cfg.json"
+            leg_cfg.write_text(
+                json.dumps(
+                    {
+                        "source_dir": str(leg_src),
+                        "output_dir": str(leg_out),
+                        "rules": [],
+                        "options": {"auto_detect": True, "replace_content": True},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rc_l, _, stderr_l = _run_cli("apply", "--config", str(leg_cfg))
+            assert rc_l == 0, stderr_l
+            conv_docx = leg_out / "old_contact.docx"
+            assert conv_docx.exists()
+            cdoc = Document(str(conv_docx))
+            body_text = "\n".join(p.text for p in cdoc.paragraphs)
+            assert "legacy.audit@example.com" not in body_text
+
+
+
 
 
 

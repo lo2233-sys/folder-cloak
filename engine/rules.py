@@ -97,10 +97,20 @@ class ReplacementEngine:
         parts.append(text[last:])
         return "".join(parts), counts
 
-    def find_reverse_ambiguities(self) -> tuple[set[str], list[str]]:
-        """Detect replacement values that cannot be unambiguously reversed (many-to-one or empty)."""
+    def find_reverse_ambiguities(
+        self, extra_blocked_replacements: set[str] | None = None
+    ) -> tuple[set[str], list[str]]:
+        """Detect replacement values that cannot be unambiguously reversed:
+        1. Many-to-one (multiple finds map to same replace)
+        2. Empty replacement
+        3. Chained rules (a rule's replace also appears as another rule's find)
+        4. Case-insensitive forward rules (cannot guarantee exact original casing, e.g. ORCHID vs orchid)
+        5. Pre-existing replacement collisions recorded during apply (e.g. PUBLIC already existed in doc)
+        """
         by_replace: dict[str, list[str]] = {}
         empty_finds: list[str] = []
+        all_finds_lower = {r.find.lower() for r in self.rules if r.find}
+
         for r in self.rules:
             if not r.replace:
                 empty_finds.append(r.find)
@@ -109,6 +119,7 @@ class ReplacementEngine:
 
         ambiguous: set[str] = set()
         warnings: list[str] = []
+
         for rep, finds in by_replace.items():
             unique_finds = list(dict.fromkeys(finds))
             if len(unique_finds) > 1:
@@ -116,15 +127,44 @@ class ReplacementEngine:
                 warnings.append(
                     f"替换词 '{rep}' 对应多个原词 {unique_finds}（多对一映射），无法准确反向还原，已跳过该词的正文还原"
                 )
+
+        # Chained replacement detection (A -> B and B -> C)
+        for r in self.rules:
+            if not r.replace or r.replace in ambiguous:
+                continue
+            if r.replace.lower() in all_finds_lower and r.replace.lower() != r.find.lower():
+                ambiguous.add(r.replace)
+                warnings.append(
+                    f"检测到链式替换（'{r.find}' → '{r.replace}'，而 '{r.replace}' 也是另一条规则的原词），为防止还原错位，已跳过 '{r.replace}' 的正文还原"
+                )
+
+        # Pre-existing replacement or case-variant collision recorded during apply
+        # (e.g. 'PUBLIC' already existed in source doc, or 'orchid' matched case-insensitive 'ORCHID')
+        if extra_blocked_replacements:
+            for rep in sorted(extra_blocked_replacements):
+                if rep in by_replace and rep not in ambiguous:
+                    ambiguous.add(rep)
+                    warnings.append(
+                        f"替换词 '{rep}' 在原文档中已存在或匹配了不同大小写变体，反向还原会改错原文内容，已跳过 '{rep}' 的正文还原"
+                    )
+
         if empty_finds:
             warnings.append(
                 f"原词 {empty_finds} 被替换为空字符串，无法反向还原正文"
             )
         return ambiguous, warnings
 
-    def build_reverse_engine(self, skip_ambiguous: bool = True) -> "ReplacementEngine":
+    def build_reverse_engine(
+        self,
+        skip_ambiguous: bool = True,
+        extra_blocked_replacements: set[str] | None = None,
+    ) -> "ReplacementEngine":
         """Build a reverse engine (replace -> find) for reversible text restoration."""
-        ambiguous, _ = self.find_reverse_ambiguities() if skip_ambiguous else (set(), [])
+        ambiguous, _ = (
+            self.find_reverse_ambiguities(extra_blocked_replacements)
+            if skip_ambiguous
+            else (set(), [])
+        )
         reverse_rules: list[ReplacementRule] = []
         seen: set[str] = set()
         for r in self.rules:

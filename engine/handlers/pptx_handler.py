@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
+import zipfile
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -275,4 +278,71 @@ def process_pptx(
         if result.modified or result.metadata_cleared:
             prs.save(str(file_path))
 
+    # Post-pass: redact embedded chart workbooks (ppt/embeddings/*.xlsx) and warn on other embeddings
+    if options.replace_content or options.clear_metadata:
+        _process_pptx_embeddings(file_path, engine, options, dry_run, result)
+
     return result
+
+
+def _process_pptx_embeddings(
+    file_path: Path,
+    engine: ReplacementEngine,
+    options: TaskOptions,
+    dry_run: bool,
+    result: HandlerResult,
+) -> None:
+    """Redact embedded Excel workbooks (e.g. chart data) inside ppt/embeddings/."""
+    if not zipfile.is_zipfile(file_path):
+        return
+    from engine.handlers.xlsx_handler import process_xlsx
+
+    updates: dict[str, bytes] = {}
+    unscanned: list[str] = []
+
+    with zipfile.ZipFile(file_path, "r") as zin:
+        embed_names = [n for n in zin.namelist() if n.startswith("ppt/embeddings/") and not n.endswith("/")]
+        if not embed_names:
+            return
+        with tempfile.TemporaryDirectory(prefix="fc_ppt_emb_") as tmp_dir:
+            tmp_root = Path(tmp_dir)
+            for idx, name in enumerate(embed_names):
+                ext = Path(name).suffix.lower()
+                if ext in {".xlsx", ".xlsm"}:
+                    tmp_wb = tmp_root / f"emb_{idx}{ext}"
+                    tmp_wb.write_bytes(zin.read(name))
+                    try:
+                        emb_res = process_xlsx(tmp_wb, engine, options, dry_run=dry_run)
+                        merge_counts(result.hits, emb_res.hits)
+                        result.warnings.extend(emb_res.warnings)
+                        if not dry_run and (emb_res.modified or emb_res.metadata_cleared):
+                            updates[name] = tmp_wb.read_bytes()
+                    except Exception:
+                        unscanned.append(Path(name).name)
+                else:
+                    unscanned.append(Path(name).name)
+
+    if unscanned:
+        result.warnings.append(
+            {
+                "code": "pptx_embedded_object_unscanned",
+                "message": f"PPT 内嵌对象无法自动脱敏，外发前请人工复核: {', '.join(unscanned)}",
+            }
+        )
+
+    if updates and not dry_run:
+        fd, tmp_name = tempfile.mkstemp(suffix=file_path.suffix, dir=str(file_path.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with zipfile.ZipFile(file_path, "r") as zin, zipfile.ZipFile(
+                tmp_path, "w", compression=zipfile.ZIP_DEFLATED
+            ) as zout:
+                for info in zin.infolist():
+                    data = updates.get(info.filename, zin.read(info.filename))
+                    zout.writestr(info, data)
+            os.replace(tmp_path, file_path)
+            result.modified = True
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise

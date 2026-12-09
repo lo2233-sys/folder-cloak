@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
+import zipfile
 from pathlib import Path
+from typing import Any
 
+from lxml import etree
 from openpyxl import load_workbook
 
 from engine.handlers import HandlerResult
@@ -40,33 +45,117 @@ def _format_sheet_ref(sheet_name: str, force_quote: bool = False) -> str:
     return sheet_name
 
 
+_SHEET_REF_PATTERN = re.compile(
+    r"'((?:[^']|'')+)'!|(?<![A-Za-z0-9_'\u4e00-\u9fff.])([A-Za-z_\u4e00-\u9fff][A-Za-z0-9_.\u4e00-\u9fff]*)!"
+)
+
+
 def _update_formula_sheet_refs(
     formula: str, sheet_renames: dict[str, str]
 ) -> str:
-    """Update cross-sheet references ('OldSheet'! or OldSheet!) in an Excel formula."""
+    """Atomically update all cross-sheet references ('Old'! or Old!) in a single pass.
+
+    Single-pass replacement guarantees that renaming SheetA->SheetB and SheetB->SheetC
+    never cascades SheetA's references onto SheetC.
+    """
     if not sheet_renames or "!" not in formula:
         return formula
 
-    updated = formula
-    # Sort longest sheet names first to avoid partial prefix matches
-    for old_name in sorted(sheet_renames.keys(), key=len, reverse=True):
-        new_name = sheet_renames[old_name]
-        old_escaped_q = old_name.replace("'", "''")
-        # 1. Quoted reference: 'Old Name'!
-        quoted_pat = re.compile(rf"'{re.escape(old_escaped_q)}'!")
-        updated = quoted_pat.sub(
-            lambda _m, nn=new_name: f"{_format_sheet_ref(nn, force_quote=True)}!",
-            updated,
+    lookup = {k.lower(): v for k, v in sheet_renames.items()}
+
+    def _repl(match: re.Match[str]) -> str:
+        quoted_name = match.group(1)
+        if quoted_name is not None:
+            unescaped = quoted_name.replace("''", "'")
+            new_name = lookup.get(unescaped.lower())
+            if new_name is None:
+                return match.group(0)
+            return f"{_format_sheet_ref(new_name, force_quote=True)}!"
+        unquoted_name = match.group(2)
+        new_name = lookup.get(unquoted_name.lower())
+        if new_name is None:
+            return match.group(0)
+        return f"{_format_sheet_ref(new_name, force_quote=False)}!"
+
+    return _SHEET_REF_PATTERN.sub(_repl, formula)
+
+
+def _process_xlsx_pivot_xml(
+    file_path: Path,
+    engine: ReplacementEngine,
+    dry_run: bool,
+    result: HandlerResult,
+) -> None:
+    """Scan and redact sensitive strings in xl/pivotCache/*.xml and xl/pivotTables/*.xml."""
+    if not zipfile.is_zipfile(file_path):
+        return
+
+    pivot_entries: list[str] = []
+    updates: dict[str, bytes] = {}
+
+    with zipfile.ZipFile(file_path, "r") as zin:
+        for name in zin.namelist():
+            if (
+                name.startswith("xl/pivotCache/")
+                or name.startswith("xl/pivotTables/")
+            ) and name.endswith(".xml"):
+                pivot_entries.append(name)
+                raw_bytes = zin.read(name)
+                try:
+                    root = etree.fromstring(raw_bytes)
+                except Exception:
+                    continue
+                xml_changed = False
+                for elem in root.iter():
+                    local = etree.QName(elem.tag).localname if isinstance(elem.tag, str) else ""
+                    for attr_name in ("v", "name", "caption", "dataCaption"):
+                        val = elem.get(attr_name)
+                        if not val:
+                            continue
+                        if attr_name == "v" and local != "s":
+                            continue
+                        new_val, counts = engine.replace_text(val)
+                        if counts:
+                            merge_counts(result.hits, counts)
+                            if not dry_run and new_val != val:
+                                elem.set(attr_name, new_val)
+                                xml_changed = True
+                    if elem.text and elem.text.strip():
+                        new_txt, counts = engine.replace_text(elem.text)
+                        if counts:
+                            merge_counts(result.hits, counts)
+                            if not dry_run and new_txt != elem.text:
+                                elem.text = new_txt
+                                xml_changed = True
+                if xml_changed and not dry_run:
+                    updates[name] = etree.tostring(
+                        root, xml_declaration=True, encoding="UTF-8", standalone=True
+                    )
+
+    if pivot_entries:
+        result.warnings.append(
+            {
+                "code": "xlsx_pivot_cache_review",
+                "message": f"工作簿包含 {len(pivot_entries)} 个透视表/透视缓存 XML（已尝试脱敏文本项，外发前建议在 Excel 中刷新或复核透视表）",
+            }
         )
-        # 2. Unquoted reference: (?<![A-Za-z0-9_'\u4e00-\u9fff])OldName!
-        unquoted_pat = re.compile(
-            rf"(?<![A-Za-z0-9_'\u4e00-\u9fff]){re.escape(old_name)}!"
-        )
-        updated = unquoted_pat.sub(
-            lambda _m, nn=new_name: f"{_format_sheet_ref(nn, force_quote=False)}!",
-            updated,
-        )
-    return updated
+
+    if updates and not dry_run:
+        fd, tmp_name = tempfile.mkstemp(suffix=file_path.suffix, dir=str(file_path.parent))
+        os.close(fd)
+        tmp_path = Path(tmp_name)
+        try:
+            with zipfile.ZipFile(file_path, "r") as zin, zipfile.ZipFile(
+                tmp_path, "w", compression=zipfile.ZIP_DEFLATED
+            ) as zout:
+                for info in zin.infolist():
+                    data = updates.get(info.filename, zin.read(info.filename))
+                    zout.writestr(info, data)
+            os.replace(tmp_path, file_path)
+            result.modified = True
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
 
 def process_xlsx(
@@ -83,22 +172,43 @@ def process_xlsx(
         sheet_renames: dict[str, str] = {}
 
         if options.replace_content and engine.has_rules:
-            existing_titles = set(wb.sheetnames)
-
-            # Pass 1: Sheet name replacement (collect mapping for formula sync)
+            # Pass 1: Plan all sheet renames first, then execute two-phase rename
+            # so swapping or chaining sheet names never collides with an unrenamed sheet!
+            to_rename: list[tuple[Any, str, str]] = []
+            reserved_lower: set[str] = set()
             for ws in wb.worksheets:
                 old_title = ws.title
                 new_title, title_counts = engine.replace_text(old_title)
                 if title_counts:
                     merge_counts(result.hits, title_counts)
-                    if not dry_run:
-                        existing_titles.discard(old_title)
-                        safe_title = _sanitize_sheet_name(new_title, existing_titles)
-                        if safe_title != old_title:
-                            ws.title = safe_title
-                            sheet_renames[old_title] = safe_title
-                            result.modified = True
-                        existing_titles.add(safe_title)
+                    if not dry_run and new_title != old_title:
+                        to_rename.append((ws, old_title, new_title))
+                    else:
+                        reserved_lower.add(old_title.lower())
+                else:
+                    reserved_lower.add(old_title.lower())
+
+            planned: list[tuple[Any, str, str]] = []
+            for ws, old_title, new_title in to_rename:
+                cleaned = _EXCEL_FORBIDDEN_SHEET_CHARS.sub("_", new_title).strip() or "Sheet"
+                base = cleaned[:_EXCEL_MAX_SHEET_LEN]
+                safe_title = base
+                idx = 2
+                while safe_title.lower() in reserved_lower:
+                    suffix = f"_{idx}"
+                    safe_title = base[: _EXCEL_MAX_SHEET_LEN - len(suffix)] + suffix
+                    idx += 1
+                reserved_lower.add(safe_title.lower())
+                if safe_title != old_title:
+                    planned.append((ws, old_title, safe_title))
+                    sheet_renames[old_title] = safe_title
+                    result.modified = True
+
+            if not dry_run and planned:
+                for idx, (ws, _old_t, _new_t) in enumerate(planned):
+                    ws.title = f"__fc_tmp_{idx}__"
+                for ws, _old_t, final_t in planned:
+                    ws.title = final_t
 
             # Sync defined names when sheets are renamed
             if not dry_run and sheet_renames and getattr(wb, "defined_names", None):
@@ -206,5 +316,9 @@ def process_xlsx(
                 wb.save(str(file_path))
     finally:
         wb.close()
+
+    # Post-pass: scan & redact Excel pivot caches / pivot tables XML
+    if options.replace_content and engine.has_rules:
+        _process_xlsx_pivot_xml(file_path, engine, dry_run, result)
 
     return result

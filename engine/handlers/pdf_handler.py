@@ -199,6 +199,146 @@ def process_pdf(
                 page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS)
                 any_redacted = True
 
+            # Process PDF annotations (sticky notes, FreeText, popups, stamps) & URI links
+            if options.replace_content or options.clear_metadata:
+                annot = page.first_annot
+                while annot is not None:
+                    next_annot = annot.next
+                    info = dict(annot.info or {})
+                    annot_changed = False
+                    for field_key in ("content", "subject", "title"):
+                        val = info.get(field_key) or ""
+                        if not val:
+                            continue
+                        if options.replace_content and engine.has_rules:
+                            new_val, counts = engine.replace_text(val)
+                            if counts:
+                                for rk, rv in counts.items():
+                                    result.hits[rk] = result.hits.get(rk, 0) + rv
+                                if not dry_run and new_val != val:
+                                    info[field_key] = new_val
+                                    annot_changed = True
+                        if field_key == "title" and options.clear_metadata and not dry_run and info.get("title"):
+                            info["title"] = ""
+                            annot_changed = True
+                    if annot_changed and not dry_run:
+                        try:
+                            annot.set_info(info)
+                            annot.update()
+                            any_redacted = True
+                        except Exception:
+                            result.warnings.append(
+                                {
+                                    "code": "pdf_annotation_review",
+                                    "message": f"第 {page_idx} 页存在无法自动更新的 PDF 批注，请人工复核",
+                                    "page": page_idx,
+                                }
+                            )
+                    annot = next_annot
+
+                if options.replace_content and engine.has_rules:
+                    for link in page.get_links() or []:
+                        uri = link.get("uri")
+                        if isinstance(uri, str) and uri:
+                            new_uri, counts = engine.replace_text(uri)
+                            if counts:
+                                for rk, rv in counts.items():
+                                    result.hits[rk] = result.hits.get(rk, 0) + rv
+                                if not dry_run and new_uri != uri:
+                                    link["uri"] = new_uri
+                                    try:
+                                        page.update_link(link)
+                                        any_redacted = True
+                                    except Exception:
+                                        pass
+
+        # Process PDF Bookmarks / Table of Contents (outlines)
+        if options.replace_content and engine.has_rules:
+            toc = doc.get_toc(simple=False)
+            if toc:
+                toc_changed = False
+                new_toc = []
+                for entry in toc:
+                    entry_copy = list(entry)
+                    title = str(entry_copy[1] or "")
+                    if title:
+                        new_title, counts = engine.replace_text(title)
+                        if counts:
+                            for rk, rv in counts.items():
+                                result.hits[rk] = result.hits.get(rk, 0) + rv
+                            if not dry_run and new_title != title:
+                                entry_copy[1] = new_title
+                                toc_changed = True
+                    new_toc.append(entry_copy)
+                if toc_changed and not dry_run:
+                    doc.set_toc(new_toc)
+                    any_redacted = True
+
+        # Inspect PDF embedded file attachments: redact keys/filenames/descriptions and ALWAYS warn for review
+        emb_names = list(doc.embfile_names() or [])
+        if emb_names:
+            for emb_name in emb_names:
+                try:
+                    emb_info = doc.embfile_info(emb_name) or {}
+                except Exception:
+                    emb_info = {}
+                emb_filename = str(emb_info.get("filename") or emb_name)
+                emb_desc = str(emb_info.get("desc") or "")
+                new_key = emb_name
+                new_fname = emb_filename
+                new_desc = emb_desc
+                emb_meta_changed = False
+                if options.replace_content and engine.has_rules:
+                    nk, c0 = engine.replace_text(emb_name)
+                    if c0:
+                        for rk, rv in c0.items():
+                            result.hits[rk] = result.hits.get(rk, 0) + rv
+                        if not dry_run and nk and nk != emb_name:
+                            new_key = nk
+                            emb_meta_changed = True
+                    nf, c1 = engine.replace_text(emb_filename)
+                    if c1:
+                        for rk, rv in c1.items():
+                            result.hits[rk] = result.hits.get(rk, 0) + rv
+                        if not dry_run and nf != emb_filename:
+                            new_fname = nf
+                            emb_meta_changed = True
+                    nd, c2 = engine.replace_text(emb_desc)
+                    if c2:
+                        for rk, rv in c2.items():
+                            result.hits[rk] = result.hits.get(rk, 0) + rv
+                        if not dry_run and nd != emb_desc:
+                            new_desc = nd
+                            emb_meta_changed = True
+                if emb_meta_changed and not dry_run:
+                    try:
+                        if new_key != emb_name:
+                            raw_buf = doc.embfile_get(emb_name)
+                            doc.embfile_del(emb_name)
+                            doc.embfile_add(
+                                new_key,
+                                raw_buf,
+                                filename=new_fname,
+                                ufilename=new_fname,
+                                desc=new_desc,
+                            )
+                        else:
+                            doc.embfile_upd(
+                                emb_name,
+                                filename=new_fname,
+                                ufilename=new_fname,
+                                desc=new_desc,
+                            )
+                        any_redacted = True
+                    except Exception:
+                        pass
+            result.warnings.append(
+                {
+                    "code": "pdf_embedded_attachment_review",
+                    "message": f"PDF 包含 {len(emb_names)} 个内嵌附件，附件内部内容未自动脱敏，外发前请人工复核或移除",
+                }
+            )
+
         result.modified = any_redacted
 
         if not dry_run:
