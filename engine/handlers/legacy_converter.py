@@ -197,6 +197,63 @@ def _convert_via_windows_com(
     return None, ""
 
 
+def _has_xlrd() -> bool:
+    try:
+        import xlrd  # noqa: F401
+
+        return True
+    except Exception:
+        return False
+
+
+def _convert_xls_via_xlrd(src_path: Path, out_dir: Path) -> Path | None:
+    """Pure-Python offline fallback for legacy .xls -> .xlsx using xlrd + openpyxl.
+
+    Works on macOS & Windows even when neither LibreOffice nor Excel is installed.
+    """
+    try:
+        import xlrd
+        from openpyxl import Workbook
+    except Exception:
+        return None
+
+    book = xlrd.open_workbook(str(src_path), formatting_info=False)
+    wb = Workbook()
+    default_ws = wb.active
+    wb.remove(default_ws)
+
+    for sheet_idx in range(book.nsheets):
+        src_ws = book.sheet_by_index(sheet_idx)
+        dst_ws = wb.create_sheet(title=src_ws.name[:31] or f"Sheet{sheet_idx + 1}")
+        for r in range(src_ws.nrows):
+            for c in range(src_ws.ncols):
+                cell = src_ws.cell(r, c)
+                ctype = cell.ctype
+                val = cell.value
+                if ctype == xlrd.XL_CELL_EMPTY or ctype == xlrd.XL_CELL_BLANK:
+                    continue
+                if ctype == xlrd.XL_CELL_DATE:
+                    try:
+                        val = xlrd.xldate_as_datetime(val, book.datemode)
+                    except Exception:
+                        pass
+                elif ctype == xlrd.XL_CELL_BOOLEAN:
+                    val = bool(val)
+                elif ctype == xlrd.XL_CELL_ERROR:
+                    val = xlrd.error_text_from_code.get(val, "#ERROR!")
+                dst_ws.cell(row=r + 1, column=c + 1, value=val)
+
+    if not wb.sheetnames:
+        wb.create_sheet(title="Sheet1")
+
+    expected = out_dir / f"{src_path.stem}.xlsx"
+    wb.save(str(expected))
+    wb.close()
+    if expected.exists() and expected.stat().st_size > 0:
+        return expected
+    return None
+
+
 def has_converter_for(ext: str) -> tuple[bool, str]:
     """Check whether an offline converter is available for a legacy/WPS extension."""
     ext_lower = ext.lower()
@@ -212,6 +269,8 @@ def has_converter_for(ext: str) -> tuple[bool, str]:
         shutil.which("powershell") or shutil.which("pwsh")
     ):
         return True, "Microsoft Office / WPS COM"
+    if ext_lower == ".xls" and _has_xlrd():
+        return True, "内置 Python xlrd"
     return False, ""
 
 
@@ -268,6 +327,15 @@ def convert_legacy_office_file(src_path: Path) -> tuple[Path | None, str]:
                 tmp_converted, backend_label = _convert_via_windows_com(
                     src_path, target_ext, out_dir
                 )
+            except Exception:
+                tmp_converted = None
+
+        # 5. Pure-Python xlrd fallback for .xls -> .xlsx (works on macOS/Windows without LibreOffice)
+        if tmp_converted is None and ext_lower == ".xls":
+            try:
+                tmp_converted = _convert_xls_via_xlrd(src_path, out_dir)
+                if tmp_converted is not None:
+                    backend_label = "内置 Python xlrd"
             except Exception:
                 tmp_converted = None
 

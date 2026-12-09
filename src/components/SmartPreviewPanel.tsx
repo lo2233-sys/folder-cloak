@@ -1,4 +1,4 @@
-import { CopyCheck, FileSearch, Table2 } from "lucide-react";
+import { CopyCheck, FileSearch, SlidersHorizontal, Table2 } from "lucide-react";
 import { useSettings } from "../contexts/SettingsContext";
 import type {
   DetectedEntityItem,
@@ -12,6 +12,7 @@ interface SmartPreviewPanelProps {
   columnStrategies: Record<string, TableColumnStrategy>;
   detectedEntities: DetectedEntityItem[];
   selectedEntityKeys: Set<string>;
+  customEntityMasks?: Record<string, string>;
   disabled?: boolean;
   onChangeColumnStrategy: (colKey: string, strategy: TableColumnStrategy) => void;
   onSyncSchemaStrategy: (
@@ -21,6 +22,7 @@ interface SmartPreviewPanelProps {
   ) => void;
   onToggleEntity: (key: string) => void;
   onToggleEntityGroup: (entityType: PrivacyEntityType, selectAll: boolean) => void;
+  onOpenEntityModal?: () => void;
 }
 
 export function makeColumnKey(col: TableColumnProfile): string {
@@ -46,11 +48,13 @@ export function SmartPreviewPanel({
   columnStrategies,
   detectedEntities,
   selectedEntityKeys,
+  customEntityMasks,
   disabled,
   onChangeColumnStrategy,
   onSyncSchemaStrategy,
   onToggleEntity,
   onToggleEntityGroup,
+  onOpenEntityModal,
 }: SmartPreviewPanelProps) {
   const { locale } = useSettings();
   const isZh = locale === "zh-CN";
@@ -222,11 +226,24 @@ export function SmartPreviewPanel({
                 ? `区域 B · 文档与备注自动识别的隐私实体（去重共 ${detectedEntities.length} 项）`
                 : `Zone B · Auto-Detected Document Entities (${detectedEntities.length} unique)`}
             </h2>
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">
-              {isZh
-                ? "勾选的实体将在脱敏时自动按建议打码替换"
-                : "Checked entities will be masked automatically on Apply"}
-            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                {isZh
+                  ? "勾选的实体将在脱敏时自动替换"
+                  : "Checked entities will be masked on Apply"}
+              </span>
+              {onOpenEntityModal && (
+                <button
+                  type="button"
+                  disabled={disabled}
+                  onClick={onOpenEntityModal}
+                  className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-[11px] font-semibold text-indigo-700 hover:bg-indigo-100 dark:border-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300"
+                >
+                  <SlidersHorizontal className="h-3 w-3" />
+                  {isZh ? "分类查看 / 自定义替换词" : "Customize Replacements"}
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="space-y-3">
@@ -268,6 +285,10 @@ export function SmartPreviewPanel({
                     {items.map((ent) => {
                       const eKey = makeEntityKey(ent);
                       const checked = selectedEntityKeys.has(eKey);
+                      const isCustom = customEntityMasks?.[eKey] !== undefined;
+                      const displayMask = isCustom
+                        ? customEntityMasks![eKey]
+                        : ent.suggested_mask;
                       return (
                         <label
                           key={eKey}
@@ -285,8 +306,14 @@ export function SmartPreviewPanel({
                             className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600"
                           />
                           <span className="font-mono">{ent.value}</span>
-                          <span className="text-[10px] text-indigo-600 dark:text-indigo-400">
-                            → {ent.suggested_mask}
+                          <span
+                            className={`text-[10px] ${
+                              isCustom
+                                ? "font-semibold text-violet-700 dark:text-violet-300"
+                                : "text-indigo-600 dark:text-indigo-400"
+                            }`}
+                          >
+                            → {displayMask}
                           </span>
                           <span className="rounded bg-white/80 px-1 text-[10px] text-slate-500 dark:bg-slate-900">
                             {ent.country} · ×{ent.count}

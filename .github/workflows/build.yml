@@ -5,20 +5,39 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      target_os:
+        description: "Build platform(s)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - windows-only
+          - macos-only
 
 permissions:
   contents: write
 
 jobs:
   build-tauri:
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - platform: macos-15
+            os_key: macos
             args: ""
           - platform: windows-latest
+            os_key: windows
             args: ""
+
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.target_os == 'all' ||
+      (inputs.target_os == 'macos-only' && matrix.os_key == 'macos') ||
+      (inputs.target_os == 'windows-only' && matrix.os_key == 'windows')
 
     runs-on: ${{ matrix.platform }}
 

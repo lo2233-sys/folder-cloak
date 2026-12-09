@@ -9,11 +9,13 @@ import {
   ScanSearch,
   Settings,
   Shield,
+  Sparkles,
   Sun,
   X,
 } from "lucide-react";
 import { AutoPrivacyBar } from "./components/AutoPrivacyBar";
 import { DropZone } from "./components/DropZone";
+import { ExtractedEntitiesModal } from "./components/ExtractedEntitiesModal";
 import { PreviewTable } from "./components/PreviewTable";
 import { ProgressBar } from "./components/ProgressBar";
 import { RestorePanel } from "./components/RestorePanel";
@@ -97,7 +99,7 @@ function loadSavedWhitelist(): string {
 }
 
 export default function App() {
-  const { settings, t, isDark, updateSettings } = useSettings();
+  const { settings, t, isDark, locale, updateSettings } = useSettings();
 
   const [activeTab, setActiveTab] = useState<"mask" | "restore">("mask");
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -127,6 +129,10 @@ export default function App() {
   const [selectedEntityKeys, setSelectedEntityKeys] = useState<Set<string>>(
     new Set(),
   );
+  const [customEntityMasks, setCustomEntityMasks] = useState<
+    Record<string, string>
+  >({});
+  const [entityModalOpen, setEntityModalOpen] = useState(false);
   const [applyResult, setApplyResult] = useState<ApplyResult | null>(null);
 
   // Persist custom rules & whitelist locally
@@ -182,6 +188,7 @@ export default function App() {
         setSettingsOpen((prev) => !prev);
       } else if (e.key === "Escape") {
         setSettingsOpen(false);
+        setEntityModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -229,15 +236,20 @@ export default function App() {
     if (hasValidScanForSmart && scanResult?.detected_entities) {
       const existingFinds = new Set(manualRules.map((r) => r.find));
       for (const ent of scanResult.detected_entities) {
+        const eKey = makeEntityKey(ent);
         if (
-          selectedEntityKeys.has(makeEntityKey(ent)) &&
+          selectedEntityKeys.has(eKey) &&
           enabledTypeSet.has(ent.entity_type) &&
           !wlLower.has(ent.value.trim().toLowerCase()) &&
           !existingFinds.has(ent.value)
         ) {
+          const customMask =
+            customEntityMasks[eKey] !== undefined
+              ? customEntityMasks[eKey]
+              : ent.suggested_mask;
           autoEntityRules.push({
             find: ent.value,
-            replace: ent.suggested_mask,
+            replace: customMask,
             case_sensitive: false,
           });
           existingFinds.add(ent.value);
@@ -293,7 +305,7 @@ export default function App() {
     setLiveWarnings([]);
   };
 
-  const handleScan = async () => {
+  const handleScan = async (openModalAfter = false) => {
     if (!sourceDir.trim()) {
       setErrorMessage(t.errPickSourceFirst);
       return;
@@ -308,6 +320,7 @@ export default function App() {
         exclude_paths: [],
       });
       setScanResult(res);
+      setCustomEntityMasks({});
 
       // Initialize default column strategies & select all detected entities
       const initCols: Record<string, TableColumnStrategy> = {};
@@ -321,11 +334,22 @@ export default function App() {
         initEnts.add(makeEntityKey(ent));
       }
       setSelectedEntityKeys(initEnts);
+      if (openModalAfter) {
+        setEntityModalOpen(true);
+      }
     } catch (err) {
       setErrorMessage(err instanceof Error ? err.message : String(err));
     } finally {
       setRunning(false);
     }
+  };
+
+  const handleOpenExtractedTerms = async () => {
+    if (scanResult) {
+      setEntityModalOpen(true);
+      return;
+    }
+    await handleScan(true);
   };
 
   const handleApply = async () => {
@@ -517,6 +541,7 @@ export default function App() {
                 setExcludedPaths(new Set());
                 setColumnStrategies({});
                 setSelectedEntityKeys(new Set());
+                setCustomEntityMasks({});
               }}
               onOutputChange={setOutputDir}
               onError={setErrorMessage}
@@ -559,11 +584,24 @@ export default function App() {
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {t.actionBarHint}
               </p>
-              <div className="flex items-center gap-2.5">
+              <div className="flex flex-wrap items-center gap-2.5">
+                {autoDetect && (
+                  <button
+                    type="button"
+                    disabled={running || !sourceDir.trim()}
+                    onClick={handleOpenExtractedTerms}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-violet-200 bg-violet-50 px-3.5 py-2 text-xs font-semibold text-violet-700 hover:bg-violet-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-violet-900 dark:bg-violet-950/60 dark:text-violet-300 dark:hover:bg-violet-950"
+                  >
+                    <Sparkles className="h-3.5 w-3.5" />
+                    {locale === "zh-CN"
+                      ? `自动提取词${scanResult ? ` (${scanResult.detected_entities?.length ?? 0})` : ""}`
+                      : `Extracted Terms${scanResult ? ` (${scanResult.detected_entities?.length ?? 0})` : ""}`}
+                  </button>
+                )}
                 <button
                   type="button"
                   disabled={running || !sourceDir.trim()}
-                  onClick={handleScan}
+                  onClick={() => handleScan(false)}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-4 py-2 text-xs font-semibold text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50 dark:border-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-300 dark:hover:bg-indigo-950"
                 >
                   <ScanSearch className="h-4 w-4" />
@@ -588,6 +626,7 @@ export default function App() {
                   columnStrategies={columnStrategies}
                   detectedEntities={scanResult.detected_entities ?? []}
                   selectedEntityKeys={selectedEntityKeys}
+                  customEntityMasks={customEntityMasks}
                   disabled={running}
                   onChangeColumnStrategy={(colKey, st) =>
                     setColumnStrategies((prev) => ({ ...prev, [colKey]: st }))
@@ -595,6 +634,7 @@ export default function App() {
                   onSyncSchemaStrategy={handleSyncSchemaStrategy}
                   onToggleEntity={handleToggleEntity}
                   onToggleEntityGroup={handleToggleEntityGroup}
+                  onOpenEntityModal={() => setEntityModalOpen(true)}
                 />
 
                 <PreviewTable
@@ -746,6 +786,28 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {/* Categorized Auto-Extracted Terms & Custom Replacement Modal */}
+      <ExtractedEntitiesModal
+        open={entityModalOpen}
+        detectedEntities={scanResult?.detected_entities ?? []}
+        selectedEntityKeys={selectedEntityKeys}
+        customEntityMasks={customEntityMasks}
+        disabled={running}
+        onClose={() => setEntityModalOpen(false)}
+        onToggleEntity={handleToggleEntity}
+        onToggleEntityGroup={handleToggleEntityGroup}
+        onChangeEntityMask={(key, mask) =>
+          setCustomEntityMasks((prev) => ({ ...prev, [key]: mask }))
+        }
+        onResetEntityMask={(key) =>
+          setCustomEntityMasks((prev) => {
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          })
+        }
+      />
     </div>
   );
 }

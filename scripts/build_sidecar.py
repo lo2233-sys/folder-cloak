@@ -130,6 +130,8 @@ def main() -> int:
         "engine.table_profiler",
         "--hidden-import",
         "lxml._elementpath",
+        "--hidden-import",
+        "xlrd",
         "--collect-data",
         "docx",
         "--collect-data",
