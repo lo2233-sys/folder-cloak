@@ -48,9 +48,10 @@ def test_image_dry_run_and_visual_redaction(tmp_path: Path, monkeypatch: Any) ->
     im.save(str(img_path))
     orig_bytes = img_path.read_bytes()
 
-    # Use live native OCR if available; otherwise stub OCR lines deterministically for CI/sandbox
+    # Use live native OCR if available with both EN+ZH recognition; otherwise stub deterministically for CI/sandbox
     live_probe = image_handler.recognize_image_text(img_path, 900, 320)
-    if live_probe is None:
+    joined_probe = "\n".join(line.text for line in (live_probe or []))
+    if not live_probe or "ACME_SECRET" not in joined_probe or "星辰科技有限公司" not in joined_probe:
         monkeypatch.setattr(
             image_handler,
             "recognize_image_text",
