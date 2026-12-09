@@ -295,9 +295,9 @@ def test_f17_table_column_strategy_respects_whitelist(tmp_path: Path) -> None:
 
 
 def test_other_category_extraction_filtering_and_opt_in_only(tmp_path: Path) -> None:
-    """'other' extracts site/point/project nouns, rejects stopwords, and is NEVER auto-applied."""
+    """'other' extracts core site/project stems (e.g. 白鹤滩 from 白鹤滩水文站/雨量站), rejects stopwords, and is NEVER auto-applied."""
     text = (
-        "本项目位于白鹤滩水文站和上游监测点之间，含D站与Station D调度数据；"
+        "本项目位于2025年白鹤滩水文站、白鹤滩雨量站和上游监测点之间，含D站与Station D调度数据；"
         "不含火车站、终点站、官方网站、重点项目、核心工程等常见词。"
         "联系人邮箱：ops@example.com"
     )
@@ -305,7 +305,11 @@ def test_other_category_extraction_filtering_and_opt_in_only(tmp_path: Path) -> 
     entities = detector.extract(text)
     other_vals = {e.value for e in entities if e.entity_type == "other"}
 
-    assert "白鹤滩水文站" in other_vals
+    # Proper name stem '白鹤滩' extracted once from both 白鹤滩水文站 & 白鹤滩雨量站
+    assert "白鹤滩" in other_vals
+    assert "白鹤滩水文站" not in other_vals
+    assert "白鹤滩雨量站" not in other_vals
+    # Directional generic stem keeps full compound; short alphanumeric code keeps suffix
     assert "上游监测点" in other_vals
     assert "D站" in other_vals
     assert "Station D" in other_vals
@@ -368,7 +372,7 @@ def test_legacy_doc_auto_extracts_entities_during_dry_run_scan(tmp_path: Path) -
     src_dir.mkdir(parents=True, exist_ok=True)
     txt_tmp = tmp_path / "seed.txt"
     txt_tmp.write_text(
-        "汇报人：张三丰\n邮箱：legacy.scan@example.com\n站点：白鹤滩水文站、D站\n",
+        "汇报人：张三丰\n邮箱：legacy.scan@example.com\n站点：白鹤滩水文站、白鹤滩雨量站、D站\n",
         encoding="utf-8",
     )
     doc_path = src_dir / "旧版报告.doc"
@@ -402,7 +406,7 @@ def test_legacy_doc_auto_extracts_entities_during_dry_run_scan(tmp_path: Path) -
     scan_res = next(e for e in events if e["type"] == "result")["data"]
     found = {(e["entity_type"], e["value"]) for e in scan_res["detected_entities"]}
     assert ("email", "legacy.scan@example.com") in found
-    assert ("other", "白鹤滩水文站") in found
+    assert ("other", "白鹤滩") in found
     assert ("other", "D站") in found
     # Source directory must remain untouched (no .docx created alongside .doc)
     assert list(src_dir.iterdir()) == [doc_path]
@@ -451,8 +455,8 @@ def test_excel_short_cells_titles_and_filenames_extract_entities(tmp_path: Path)
         e["value"] for e in scan_res["detected_entities"] if e["entity_type"] == "other"
     }
     assert "D站" in other_vals
-    assert "白鹤滩水文站" in other_vals
-    assert "东湖水库" in other_vals
+    assert "白鹤滩" in other_vals
+    assert "东湖" in other_vals
     assert "上游监测点" in other_vals
     assert "A1点" in other_vals
 

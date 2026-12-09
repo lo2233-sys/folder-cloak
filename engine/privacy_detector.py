@@ -232,7 +232,7 @@ def format_partial_mask(value: str, entity_type: str) -> str:
         if " " in s:
             head = s.split()[0]
             return f"{head} ***"
-        if len(s) >= 2 and "\u4e00" <= s[-1] <= "\u9fa5":
+        if len(s) >= 2 and s[-1] in "站点库坝厂区段":
             return f"***{s[-1]}"
         return "***"
 
@@ -296,13 +296,15 @@ _RE_JP_POSTAL_ADDR = re.compile(
 
 # Layer 2 (Opt-in): Domain-specific Sites / Points / Facilities / Projects / Code Names
 _CN_OTHER_SUFFIXES = (
-    r"(?:水文站|气象站|观测站|监测站|变电站|水电站|泵站|电站|工作站|服务站|测站|基站|"
+    r"(?:水文站|雨量站|水位站|水情站|气象站|观测站|监测站|测雨站|遥测站|泥沙站|蒸发站|墒情站|水质站|流量站|潮位站|"
+    r"变电站|水电站|泵站|电站|工作站|服务站|测站|基站|"
     r"监测点|观测点|采样点|控制点|测量点|点位|站点|"
     r"水库|水闸|大坝|枢纽|库区|灌区|流域|厂区|园区|基地|片区|标段|工程|项目)"
 )
 _RE_CN_OTHER_COMPOUND = re.compile(
-    rf"([A-Za-z0-9\u4e00-\u9fa5]{{1,10}}?{_CN_OTHER_SUFFIXES})"
+    rf"([A-Za-z0-9\u4e00-\u9fa5]{{1,10}}?)({_CN_OTHER_SUFFIXES})"
 )
+_RE_CN_PURE_STEM = re.compile(r"^[\u4e00-\u9fa5]{2,8}$")
 _RE_CN_OTHER_SHORT_SITE = re.compile(
     r"(?<![A-Za-z0-9])([A-Za-z](?:\d{0,3})?(?:号)?(?:站|点|库|坝|厂|区)|\d{1,3}号(?:站|点|库|坝|厂|区|标段))"
 )
@@ -310,7 +312,7 @@ _RE_EN_OTHER_NOUN = re.compile(
     r"(?<![A-Za-z0-9])(?:Station|Site|Point|Project|Plant|Facility|Depot|Terminal|Reservoir|Dam|Block|Zone|Sector|Unit)\s+[A-Z0-9][A-Za-z0-9\-]{0,16}(?![A-Za-z0-9])"
 )
 _RE_CN_LEADING_FUNC = re.compile(
-    r"^(?:位于|到达|来自|经过|通过|关于|针对|包括|涉及|新建|改建|扩建|建设|上述|以下|"
+    r"^(?:\d{2,4}年(?:\d{1,2}月)?(?:\d{1,2}日)?|位于|到达|来自|经过|通过|关于|针对|包括|涉及|新建|改建|扩建|建设|上述|以下|"
     r"在|至|到|从|由|向|对|与|和|及|或|为|是|有|将|把|被|按|经|以|于|的|了|着|过|等|该|本|此|其|各|某)+"
 )
 _CN_OTHER_STOPWORDS: frozenset[str] = frozenset({
@@ -318,7 +320,7 @@ _CN_OTHER_STOPWORDS: frozenset[str] = frozenset({
     "起点", "终点", "节点", "站点", "点位", "网站", "车站", "火车站", "高铁站",
     "地铁站", "公交站", "汽车站", "加油站", "充电站", "收费站", "终点站", "始发站",
     "官方网站", "工作站", "服务站", "监测点", "观测点", "采样点", "控制点", "测量点",
-    "水文站", "气象站", "观测站", "监测站", "变电站", "水电站", "泵站", "电站", "测站", "基站",
+    "水文站", "雨量站", "水位站", "水情站", "气象站", "观测站", "监测站", "变电站", "水电站", "泵站", "电站", "测站", "基站",
     "水库", "水闸", "大坝", "枢纽", "库区", "灌区", "流域", "厂区", "园区", "基地", "片区", "标段", "工程", "项目",
     "重点项目", "示范项目", "工程项目", "建设项目", "试点项目", "核心项目", "主要项目", "相关项目", "其他项目",
     "重点工程", "示范工程", "建设工程", "主体工程", "附属工程", "相关工程", "主要工程",
@@ -330,6 +332,13 @@ _CN_OTHER_GENERIC_PREFIXES: tuple[str, ...] = (
     "火车", "高铁", "地铁", "公交", "汽车", "客运", "货运", "加油", "充电",
     "收费", "官方", "门户", "垃圾", "回收", "中转", "快递", "终点", "起点", "始发",
 )
+# Stems that are generic directional/ordinal modifiers rather than proper names;
+# keep the full compound (e.g. '上游监测点') instead of stripping down to '上游'.
+_CN_OTHER_GENERIC_STEMS: frozenset[str] = frozenset({
+    "上游", "下游", "中游", "左岸", "右岸", "东岸", "西岸", "南岸", "北岸",
+    "东区", "西区", "南区", "北区", "内部", "外部", "一期", "二期", "三期", "四期",
+    "一号", "二号", "三号", "四号", "主坝", "副坝", "前池", "尾水", "自动", "人工",
+})
 
 
 class PrivacyDetector:
@@ -455,13 +464,24 @@ class PrivacyDetector:
         # 8. Other (Opt-in: sites, monitoring points, facilities, projects, code names)
         if "other" in self.enabled_types:
             for m in _RE_CN_OTHER_COMPOUND.finditer(text):
-                cand = _RE_CN_LEADING_FUNC.sub("", m.group(1)).strip()
+                stem = _RE_CN_LEADING_FUNC.sub("", m.group(1)).strip()
+                suffix = m.group(2)
+                if not stem:
+                    continue
+                full_cand = f"{stem}{suffix}"
                 if (
-                    len(cand) >= 3
-                    and cand not in _CN_OTHER_STOPWORDS
-                    and not cand.startswith(_CN_OTHER_GENERIC_PREFIXES)
+                    full_cand in _CN_OTHER_STOPWORDS
+                    or stem in _CN_OTHER_STOPWORDS
+                    or full_cand.startswith(_CN_OTHER_GENERIC_PREFIXES)
                 ):
-                    _add("other", cand, "CN")
+                    continue
+                # For proper Chinese names (e.g. '白鹤滩水文站', '白鹤滩雨量站'),
+                # extract the core root name ('白鹤滩') so one rule cleanly masks all
+                # station/facility variants while preserving '水文站'/'雨量站'.
+                if _RE_CN_PURE_STEM.match(stem) and stem not in _CN_OTHER_GENERIC_STEMS:
+                    _add("other", stem, "CN")
+                elif len(full_cand) >= 3:
+                    _add("other", full_cand, "CN")
             for m in _RE_CN_OTHER_SHORT_SITE.finditer(text):
                 cand = m.group(1).strip()
                 if cand and cand not in _CN_OTHER_STOPWORDS:
