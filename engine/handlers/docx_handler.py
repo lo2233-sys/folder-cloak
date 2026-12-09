@@ -151,29 +151,32 @@ def _process_part_hyperlinks(
     return modified
 
 
-def _process_comments(
+def _process_notes_and_comments(
     doc: Any,
     engine: ReplacementEngine,
     options: TaskOptions,
     dry_run: bool,
     total_hits: dict[str, int],
 ) -> bool:
-    """Replace sensitive text and sanitize authors in Word comments (word/comments.xml)."""
+    """Replace sensitive text in Word comments, footnotes, and endnotes, and sanitize comment authors."""
     modified = False
     rels = getattr(doc.part, "rels", None)
     if not rels:
         return False
     for rel in rels.values():
-        if not getattr(rel, "reltype", "").endswith("/comments"):
+        reltype = getattr(rel, "reltype", "")
+        is_comments = reltype.endswith("/comments")
+        is_notes = reltype.endswith("/footnotes") or reltype.endswith("/endnotes")
+        if not (is_comments or is_notes):
             continue
-        comments_part = getattr(rel, "target_part", None)
-        if comments_part is None:
+        target_part = getattr(rel, "target_part", None)
+        if target_part is None:
             continue
-        root = getattr(comments_part, "_element", None)
+        root = getattr(target_part, "_element", None)
         if root is None:
             continue
 
-        # 1. Replace text inside comment paragraphs
+        # 1. Replace text inside paragraphs
         if options.replace_content and engine.has_rules:
             for p_elem in root.findall(f".//{_W_P}"):
                 counts, changed = _replace_xml_paragraph(p_elem, engine, dry_run)
@@ -181,22 +184,23 @@ def _process_comments(
                 modified = modified or changed
 
         # 2. Replace or clear comment author / initials attributes
-        for comment_elem in root:
-            for attr in (_W_AUTHOR, _W_INITIALS):
-                val = comment_elem.get(attr)
-                if not val:
-                    continue
-                if options.replace_content and engine.has_rules:
-                    new_val, counts = engine.replace_text(val)
-                    if counts:
-                        merge_counts(total_hits, counts)
-                        if not dry_run and new_val != val:
-                            comment_elem.set(attr, new_val)
+        if is_comments:
+            for comment_elem in root:
+                for attr in (_W_AUTHOR, _W_INITIALS):
+                    val = comment_elem.get(attr)
+                    if not val:
+                        continue
+                    if options.replace_content and engine.has_rules:
+                        new_val, counts = engine.replace_text(val)
+                        if counts:
+                            merge_counts(total_hits, counts)
+                            if not dry_run and new_val != val:
+                                comment_elem.set(attr, new_val)
+                                modified = True
+                    if options.clear_metadata and not dry_run:
+                        if comment_elem.get(attr):
+                            comment_elem.set(attr, "")
                             modified = True
-                if options.clear_metadata and not dry_run:
-                    if comment_elem.get(attr):
-                        comment_elem.set(attr, "")
-                        modified = True
     return modified
 
 
@@ -207,21 +211,34 @@ def _process_container(
     total_hits: dict[str, int],
 ) -> bool:
     modified = False
+    visited_p: set[Any] = set()
+
     for para in container.paragraphs:
-        counts, changed = _replace_xml_paragraph(para._element, engine, dry_run)
+        p_elem = para._element
+        if p_elem in visited_p:
+            continue
+        visited_p.add(p_elem)
+        counts, changed = _replace_xml_paragraph(p_elem, engine, dry_run)
         merge_counts(total_hits, counts)
         modified = modified or changed
 
     for para in _iter_table_paragraphs(container.tables):
-        counts, changed = _replace_xml_paragraph(para._element, engine, dry_run)
+        p_elem = para._element
+        if p_elem in visited_p:
+            continue
+        visited_p.add(p_elem)
+        counts, changed = _replace_xml_paragraph(p_elem, engine, dry_run)
         merge_counts(total_hits, counts)
         modified = modified or changed
 
-    # Process textboxes (<w:txbxContent>) inside this XML container.
+    # Process textboxes (<w:txbxContent>) inside this XML container (deduplicated against nesting).
     root_elem = getattr(container, "_element", None)
     if root_elem is not None:
         for txbx in root_elem.findall(f".//{_W_TXBX_CONTENT}"):
             for p_elem in txbx.findall(f".//{_W_P}"):
+                if p_elem in visited_p:
+                    continue
+                visited_p.add(p_elem)
                 counts, changed = _replace_xml_paragraph(p_elem, engine, dry_run)
                 merge_counts(total_hits, counts)
                 modified = modified or changed
@@ -264,10 +281,10 @@ def process_docx(
                 hl_changed = _process_part_hyperlinks(hf.part, engine, dry_run, result.hits)
                 modified = modified or changed or hl_changed
 
-    # Process comments (text replacement + author sanitization)
+    # Process comments, footnotes, and endnotes (text replacement + comment author sanitization)
     if options.replace_content or options.clear_metadata:
-        comments_changed = _process_comments(doc, engine, options, dry_run, result.hits)
-        modified = modified or comments_changed
+        notes_changed = _process_notes_and_comments(doc, engine, options, dry_run, result.hits)
+        modified = modified or notes_changed
 
     result.modified = modified
 

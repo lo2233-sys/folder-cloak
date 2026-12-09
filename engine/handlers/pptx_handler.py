@@ -143,13 +143,11 @@ def _process_chart(
     def _walk(node: Any, in_numeric: bool = False) -> None:
         nonlocal modified
         for child in node:
-            tag = child.tag
-            if tag in visited_txbodies:
+            if child in visited_txbodies:
                 continue
+            tag = child.tag
             if tag in (_C_NUM_CACHE, _C_NUM_LIT):
                 _walk(child, in_numeric=True)
-                continue
-            if child in visited_txbodies:
                 continue
             if tag == _A_T or (tag == _C_V and not in_numeric):
                 raw = child.text or ""
@@ -251,6 +249,18 @@ def process_pptx(
                     dry_run,
                     result.hits,
                     visited_txbodies,
+                )
+                modified = modified or changed
+
+        # Also process Slide Masters and Slide Layouts (e.g. confidential footers/headers)
+        for master in prs.slide_masters:
+            changed = _process_shapes(
+                master.shapes, engine, dry_run, result.hits, visited_txbodies
+            )
+            modified = modified or changed
+            for layout in master.slide_layouts:
+                changed = _process_shapes(
+                    layout.shapes, engine, dry_run, result.hits, visited_txbodies
                 )
                 modified = modified or changed
 

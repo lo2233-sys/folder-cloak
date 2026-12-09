@@ -614,12 +614,24 @@ export default function App() {
                 }`}>
                   <div className="flex flex-wrap items-center justify-between gap-3">
                     <div className="flex items-start gap-2.5">
-                      <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      {hasReviewIssues ? (
+                        <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
+                      ) : (
+                        <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                      )}
                       <div>
-                        <p className="text-sm font-semibold text-emerald-950 dark:text-emerald-100">
+                        <p className={`text-sm font-semibold ${
+                          hasReviewIssues
+                            ? "text-amber-950 dark:text-amber-100"
+                            : "text-emerald-950 dark:text-emerald-100"
+                        }`}>
                           {t.applyDoneTitle}
                         </p>
-                        <p className="mt-1 text-emerald-800 dark:text-emerald-300">
+                        <p className={`mt-1 ${
+                          hasReviewIssues
+                            ? "text-amber-800 dark:text-amber-300"
+                            : "text-emerald-800 dark:text-emerald-300"
+                        }`}>
                           {formatMsg(t.applyDoneStats, {
                             processed: applyResult.stats.files_processed,
                             modified: applyResult.stats.files_modified,
@@ -634,11 +646,21 @@ export default function App() {
                               })
                             : ""}
                         </p>
-                        <p className="mt-1.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
-                          {t.outputShareReadyLabel}
+                        <p className={`mt-1.5 font-mono text-[11px] ${
+                          hasReviewIssues
+                            ? "font-semibold text-amber-800 dark:text-amber-300"
+                            : "text-emerald-700 dark:text-emerald-400"
+                        }`}>
+                          {hasReviewIssues
+                            ? t.outputNeedsReviewLabel
+                            : t.outputShareReadyLabel}
                           {applyResult.output_dir}
                         </p>
-                        <p className="mt-0.5 font-mono text-[11px] text-emerald-700 dark:text-emerald-400">
+                        <p className={`mt-0.5 font-mono text-[11px] ${
+                          hasReviewIssues
+                            ? "text-amber-700 dark:text-amber-400"
+                            : "text-emerald-700 dark:text-emerald-400"
+                        }`}>
                           {t.mapFileLabel}
                           {applyResult.map_path}
                           {t.mapOutsideNote}
@@ -648,7 +670,11 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => openInFileManager(applyResult.output_dir)}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 font-semibold text-emerald-700 shadow-2xs hover:bg-emerald-100 dark:bg-emerald-900 dark:text-emerald-100 dark:hover:bg-emerald-800"
+                      className={`inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 font-semibold shadow-2xs ${
+                        hasReviewIssues
+                          ? "text-amber-800 hover:bg-amber-100 dark:bg-amber-900 dark:text-amber-100 dark:hover:bg-amber-800"
+                          : "text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-900 dark:text-emerald-100 dark:hover:bg-emerald-800"
+                      }`}
                     >
                       {t.openOutputDir}
                       <ExternalLink className="h-3.5 w-3.5" />

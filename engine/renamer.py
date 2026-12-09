@@ -140,8 +140,8 @@ def _auto_enrich_config_if_needed(config: TaskConfig) -> tuple[list[ReplacementR
         return rules, table_strategies
 
     # If neither auto-entity rules nor table strategies were pre-supplied (e.g. direct Apply),
-    # run a quick scan on source_dir to populate them automatically.
-    scan_data = scan_directory(config)
+    # run a quiet scan on source_dir to populate them automatically without duplicate UI warnings.
+    scan_data = scan_directory(config, quiet=True)
     existing_finds = {r.find for r in rules}
     for ent in scan_data.get("detected_entities", []):
         val = ent.get("value", "")
@@ -615,10 +615,11 @@ def restore_task(
             )
 
     # Pre-flight collision check for ALL rename operations before moving a single file!
+    # Uses os.path.samefile so case-only renames on macOS/Windows do not false-positive.
     for op in reversed(rename_ops):
         src_path = _validate_relative_map_path(op["to"], resolved_target)
         dst_path = _validate_relative_map_path(op["from"], resolved_target)
-        if src_path.exists() and dst_path.exists() and src_path != dst_path:
+        if src_path.exists() and dst_path.exists() and not os.path.samefile(src_path, dst_path):
             raise FileExistsError(
                 f"安全拦截：还原目标中已存在同名路径 '{op['from']}'，为防止覆盖已有文件，已中止还原。"
             )
@@ -648,7 +649,7 @@ def restore_task(
             )
             continue
 
-        if dst_path.exists() and src_path != dst_path:
+        if dst_path.exists() and not os.path.samefile(src_path, dst_path):
             raise FileExistsError(
                 f"安全拦截：还原时遇到同名冲突 '{original_rel}'，已中止以防覆盖已有文件。"
             )

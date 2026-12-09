@@ -82,32 +82,67 @@ def _extract_document_text_for_auto_detect(
             chunks.append(content)
         elif ext == ".docx":
             from docx import Document
+            from docx.oxml.ns import qn
 
             doc = Document(str(file_path))
+            w_txbx = qn("w:txbxContent")
+            w_p = qn("w:p")
+            w_t = qn("w:t")
+
+            def _extract_docx_tables(tables: Any, seen: set[Any]) -> None:
+                for table in tables:
+                    for row in table.rows:
+                        for cell in row.cells:
+                            tc = cell._tc
+                            if tc in seen:
+                                continue
+                            seen.add(tc)
+                            if cell.text:
+                                chunks.append(cell.text)
+                            if cell.tables:
+                                _extract_docx_tables(cell.tables, seen)
+
             for p in doc.paragraphs:
                 if p.text:
                     chunks.append(p.text)
-            seen_cells: set[Any] = set()
-            for table in doc.tables:
-                for row in table.rows:
-                    for cell in row.cells:
-                        tc = cell._tc
-                        if tc in seen_cells:
-                            continue
-                        seen_cells.add(tc)
-                        if cell.text:
-                            chunks.append(cell.text)
+            _extract_docx_tables(doc.tables, set())
+            for txbx in doc.element.findall(f".//{w_txbx}"):
+                for p_el in txbx.findall(f".//{w_p}"):
+                    txt = "".join(t.text or "" for t in p_el.findall(f".//{w_t}"))
+                    if txt.strip():
+                        chunks.append(txt)
             for sec in doc.sections:
-                for hf in (sec.header, sec.footer):
+                for hf in (
+                    sec.header, sec.first_page_header, sec.even_page_header,
+                    sec.footer, sec.first_page_footer, sec.even_page_footer,
+                ):
+                    if hf is None or hf.is_linked_to_previous:
+                        continue
                     for p in hf.paragraphs:
                         if p.text:
                             chunks.append(p.text)
+            for rel in getattr(doc.part, "rels", {}).values():
+                rt = getattr(rel, "reltype", "")
+                if rt.endswith("/comments") or rt.endswith("/footnotes") or rt.endswith("/endnotes"):
+                    tp = getattr(rel, "target_part", None)
+                    root = getattr(tp, "_element", None)
+                    if root is not None:
+                        for p_el in root.findall(f".//{w_p}"):
+                            txt = "".join(t.text or "" for t in p_el.findall(f".//{w_t}"))
+                            if txt.strip():
+                                chunks.append(txt)
         elif ext == ".pptx":
             from pptx import Presentation
 
             prs = Presentation(str(file_path))
-            for slide in prs.slides:
-                for shape in slide.shapes:
+
+            def _extract_ppt_shapes(shapes: Any) -> None:
+                for shape in shapes:
+                    if hasattr(shape, "shapes"):
+                        try:
+                            _extract_ppt_shapes(shape.shapes)
+                        except Exception:
+                            pass
                     if getattr(shape, "has_text_frame", False) and shape.text_frame.text:
                         chunks.append(shape.text_frame.text)
                     if getattr(shape, "has_table", False):
@@ -115,10 +150,25 @@ def _extract_document_text_for_auto_detect(
                             for cell in row.cells:
                                 if cell.text_frame.text:
                                     chunks.append(cell.text_frame.text)
+                    if getattr(shape, "has_chart", False):
+                        try:
+                            cs = shape.chart._chartSpace
+                            for elem in cs.iter():
+                                if elem.tag.endswith("}t") and elem.text:
+                                    chunks.append(elem.text)
+                        except Exception:
+                            pass
+
+            for slide in prs.slides:
+                _extract_ppt_shapes(slide.shapes)
                 if slide.has_notes_slide and slide.notes_slide.notes_text_frame:
                     nt = slide.notes_slide.notes_text_frame.text
                     if nt:
                         chunks.append(nt)
+            for master in prs.slide_masters:
+                _extract_ppt_shapes(master.shapes)
+                for layout in master.slide_layouts:
+                    _extract_ppt_shapes(layout.shapes)
         elif ext == ".pdf":
             import pymupdf
 
@@ -146,7 +196,7 @@ def _extract_document_text_for_auto_detect(
     return chunks, warnings
 
 
-def scan_directory(config: TaskConfig) -> dict[str, Any]:
+def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
     """Perform a non-destructive Dry-Run scan of config.source_dir."""
     source_dir = config.source_dir
     if not source_dir.exists() or not source_dir.is_dir():
@@ -183,7 +233,8 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
                     "path": rel,
                 }
                 warnings_summary.append(warn)
-                emit_warning(code="symlink_skipped", message=warn["message"], path=rel)
+                if not quiet:
+                    emit_warning(code="symlink_skipped", message=warn["message"], path=rel)
                 continue
             kept_dirnames.append(d)
             if not _is_excluded(rel, config.exclude_paths):
@@ -200,7 +251,8 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
                     "path": rel,
                 }
                 warnings_summary.append(warn)
-                emit_warning(code="symlink_skipped", message=warn["message"], path=rel)
+                if not quiet:
+                    emit_warning(code="symlink_skipped", message=warn["message"], path=rel)
                 continue
             if is_cloak_map_file(f):
                 warn = {
@@ -209,7 +261,8 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
                     "path": rel,
                 }
                 warnings_summary.append(warn)
-                emit_warning(code="historical_map_excluded", message=warn["message"], path=rel)
+                if not quiet:
+                    emit_warning(code="historical_map_excluded", message=warn["message"], path=rel)
                 continue
             if not _is_excluded(rel, config.exclude_paths):
                 files.append(f_path)
@@ -243,7 +296,8 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
             merge_counts(total_rule_hits, name_hits)
 
         processed += 1
-        emit_progress("scan", processed, total_items, path=rel, message="扫描目录")
+        if not quiet:
+            emit_progress("scan", processed, total_items, path=rel, message="扫描目录")
 
     # 2. Scan filenames, document contents, table column profiles, and auto-detected entities
     for idx, f_path in enumerate(files, start=1):
@@ -329,12 +383,13 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
         for w in file_warnings:
             w_with_path = {"path": rel, **w}
             warnings_summary.append(w_with_path)
-            emit_warning(
-                code=w.get("code", "warning"),
-                message=w.get("message", ""),
-                path=rel,
-                **{k: v for k, v in w.items() if k not in {"code", "message", "path"}},
-            )
+            if not quiet:
+                emit_warning(
+                    code=w.get("code", "warning"),
+                    message=w.get("message", ""),
+                    path=rel,
+                    **{k: v for k, v in w.items() if k not in {"code", "message", "path"}},
+                )
 
         merge_counts(total_rule_hits, name_hits)
         merge_counts(total_rule_hits, content_hits)
@@ -355,7 +410,8 @@ def scan_directory(config: TaskConfig) -> dict[str, Any]:
             )
 
         processed += 1
-        emit_progress("scan", processed, total_items, path=rel, message="扫描文件")
+        if not quiet:
+            emit_progress("scan", processed, total_items, path=rel, message="扫描文件")
 
     detected_entities = [
         {
