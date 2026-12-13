@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
   ExternalLink,
   Moon,
   Play,
@@ -16,6 +17,7 @@ import {
 import { AutoPrivacyBar } from "./components/AutoPrivacyBar";
 import { DropZone } from "./components/DropZone";
 import { ExtractedEntitiesModal } from "./components/ExtractedEntitiesModal";
+import { HistoryModal } from "./components/HistoryModal";
 import { PreviewTable } from "./components/PreviewTable";
 import { ProgressBar } from "./components/ProgressBar";
 import { RestorePanel } from "./components/RestorePanel";
@@ -28,6 +30,14 @@ import {
 } from "./components/SmartPreviewPanel";
 import { useSettings } from "./contexts/SettingsContext";
 import { formatMsg } from "./i18n/translations";
+import {
+  buildTermHistoryIndex,
+  loadHistory,
+  recordReplacementRun,
+  saveHistory,
+  type HistoryMappingPair,
+  type ReplacementHistoryRecord,
+} from "./lib/history";
 import {
   isTauriRuntime,
   openInFileManager,
@@ -134,9 +144,25 @@ export default function App() {
     Record<string, string>
   >({});
   const [entityModalOpen, setEntityModalOpen] = useState(false);
+  const [historyModalOpen, setHistoryModalOpen] = useState(false);
+  const [historyRecords, setHistoryRecords] = useState<ReplacementHistoryRecord[]>(
+    () => loadHistory(),
+  );
   const [applyResult, setApplyResult] = useState<ApplyResult | null>(null);
 
-  // Persist custom rules & whitelist locally
+  const termHistoryIndex = useMemo(
+    () => buildTermHistoryIndex(historyRecords),
+    [historyRecords],
+  );
+
+  const activeScanValueSet = useMemo(() => {
+    if (!scanResult?.detected_entities?.length) return undefined;
+    return new Set(
+      scanResult.detected_entities.map((e) => e.value.trim().toLowerCase()),
+    );
+  }, [scanResult]);
+
+  // Persist custom rules, whitelist & replacement history locally
   useEffect(() => {
     try {
       if (settings.rememberRules) {
@@ -156,6 +182,10 @@ export default function App() {
       // Ignore storage errors
     }
   }, [whitelistText]);
+
+  useEffect(() => {
+    saveHistory(historyRecords);
+  }, [historyRecords]);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -190,6 +220,7 @@ export default function App() {
       } else if (e.key === "Escape") {
         setSettingsOpen(false);
         setEntityModalOpen(false);
+        setHistoryModalOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -367,8 +398,31 @@ export default function App() {
     setApplyResult(null);
     setRunning(true);
     try {
-      const res = await runEngineApply(buildPayload(true));
+      const payload = buildPayload(true);
+      const res = await runEngineApply(payload);
       setApplyResult(res);
+
+      // Auto-record applied replacement pairs into local history
+      const entityTypeByVal = new Map<string, PrivacyEntityType>();
+      for (const ent of scanResult?.detected_entities ?? []) {
+        entityTypeByVal.set(ent.value.trim().toLowerCase(), ent.entity_type);
+      }
+      const appliedPairs: HistoryMappingPair[] = payload.rules
+        .filter((r) => r.find.trim().length > 0)
+        .map((r) => ({
+          find: r.find.trim(),
+          replace: r.replace,
+          entity_type: entityTypeByVal.get(r.find.trim().toLowerCase()),
+        }));
+      if (appliedPairs.length > 0) {
+        setHistoryRecords((prev) =>
+          recordReplacementRun(prev, {
+            sourceDir: payload.source_dir,
+            pairs: appliedPairs,
+          }),
+        );
+      }
+
       if (settings.autoOpenOutput) {
         openInFileManager(res.output_dir).catch(() => {});
       }
@@ -377,6 +431,86 @@ export default function App() {
     } finally {
       setRunning(false);
     }
+  };
+
+  const handleApplyHistoryRecord = (
+    record: ReplacementHistoryRecord,
+    mode: "align_and_merge" | "replace_rules",
+  ) => {
+    const pairMap = new Map<string, HistoryMappingPair>();
+    for (const p of record.pairs) {
+      pairMap.set(p.find.trim().toLowerCase(), p);
+    }
+
+    // 1. Align matching auto-detected entities in current scan & auto-check them
+    const matchedInScan = new Set<string>();
+    if (scanResult?.detected_entities?.length) {
+      setCustomEntityMasks((prev) => {
+        const next = { ...prev };
+        for (const ent of scanResult.detected_entities ?? []) {
+          const keyLower = ent.value.trim().toLowerCase();
+          const hit = pairMap.get(keyLower);
+          if (hit) {
+            next[makeEntityKey(ent)] = hit.replace;
+            matchedInScan.add(keyLower);
+          }
+        }
+        return next;
+      });
+      setSelectedEntityKeys((prev) => {
+        const next = new Set(prev);
+        for (const ent of scanResult.detected_entities ?? []) {
+          const keyLower = ent.value.trim().toLowerCase();
+          if (pairMap.has(keyLower)) {
+            next.add(makeEntityKey(ent));
+          }
+        }
+        return next;
+      });
+    }
+
+    // 2. Update or replace manual rules
+    if (mode === "replace_rules") {
+      setRules(
+        record.pairs.map((p, idx) => ({
+          id: `hist-${Date.now()}-${idx}`,
+          find: p.find,
+          replace: p.replace,
+        })),
+      );
+    } else {
+      setRules((prev) => {
+        const updated = prev.map((r) => {
+          const hit = pairMap.get(r.find.trim().toLowerCase());
+          return hit ? { ...r, replace: hit.replace } : r;
+        });
+        const existingLower = new Set(
+          updated.map((r) => r.find.trim().toLowerCase()),
+        );
+        const toAppend: ReplacementRule[] = [];
+        for (const [idx, p] of record.pairs.entries()) {
+          const keyLower = p.find.trim().toLowerCase();
+          if (!existingLower.has(keyLower) && !matchedInScan.has(keyLower)) {
+            toAppend.push({
+              id: `hist-${Date.now()}-${idx}`,
+              find: p.find,
+              replace: p.replace,
+            });
+            existingLower.add(keyLower);
+          }
+        }
+        return [...updated, ...toAppend];
+      });
+    }
+  };
+
+  const handlePickEntityHistory = (eKey: string, mask: string) => {
+    setCustomEntityMasks((prev) => ({ ...prev, [eKey]: mask }));
+    setSelectedEntityKeys((prev) => {
+      const next = new Set(prev);
+      next.add(eKey);
+      return next;
+    });
   };
 
   const handleToggleExclude = (relPath: string) => {
@@ -491,6 +625,23 @@ export default function App() {
 
             <button
               type="button"
+              onClick={() => setHistoryModalOpen(true)}
+              title={locale === "zh-CN" ? "历史替换记录" : "Replacement History"}
+              className="relative flex h-8 items-center justify-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
+            >
+              <Clock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+              <span className="hidden sm:inline">
+                {locale === "zh-CN" ? "历史" : "History"}
+              </span>
+              {historyRecords.length > 0 && (
+                <span className="rounded-full bg-amber-100 px-1.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
+                  {historyRecords.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setSettingsOpen(true)}
               title={`${t.tabSettings} (${navigator.platform.toLowerCase().includes("mac") ? "⌘," : "Ctrl+,"})`}
               className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
@@ -576,6 +727,9 @@ export default function App() {
               rules={rules}
               options={options}
               disabled={running}
+              historyCount={historyRecords.length}
+              termHistoryIndex={termHistoryIndex}
+              historyRecords={historyRecords}
               onRulesChange={setRules}
               onOptionsChange={(nextOpts) => {
                 setOptions(nextOpts);
@@ -583,6 +737,8 @@ export default function App() {
                   setScanResult(null);
                 }
               }}
+              onOpenHistory={() => setHistoryModalOpen(true)}
+              onApplyHistoryRecord={handleApplyHistoryRecord}
               onError={setErrorMessage}
             />
 
@@ -633,6 +789,7 @@ export default function App() {
                   detectedEntities={scanResult.detected_entities ?? []}
                   selectedEntityKeys={selectedEntityKeys}
                   customEntityMasks={customEntityMasks}
+                  historyRecords={historyRecords}
                   disabled={running}
                   onChangeColumnStrategy={(colKey, st) =>
                     setColumnStrategies((prev) => ({ ...prev, [colKey]: st }))
@@ -641,6 +798,7 @@ export default function App() {
                   onToggleEntity={handleToggleEntity}
                   onToggleEntityGroup={handleToggleEntityGroup}
                   onOpenEntityModal={() => setEntityModalOpen(true)}
+                  onApplyHistoryRecord={handleApplyHistoryRecord}
                 />
 
                 <PreviewTable
@@ -799,6 +957,8 @@ export default function App() {
         detectedEntities={scanResult?.detected_entities ?? []}
         selectedEntityKeys={selectedEntityKeys}
         customEntityMasks={customEntityMasks}
+        historyRecords={historyRecords}
+        termHistoryIndex={termHistoryIndex}
         disabled={running}
         onClose={() => setEntityModalOpen(false)}
         onToggleEntity={handleToggleEntity}
@@ -813,6 +973,27 @@ export default function App() {
             return next;
           })
         }
+        onPickEntityHistory={handlePickEntityHistory}
+        onApplyHistoryRecord={handleApplyHistoryRecord}
+      />
+
+      {/* Local Replacement History Modal */}
+      <HistoryModal
+        open={historyModalOpen}
+        records={historyRecords}
+        activeScanValues={activeScanValueSet}
+        disabled={running}
+        onClose={() => setHistoryModalOpen(false)}
+        onApplyRecord={handleApplyHistoryRecord}
+        onRenameRecord={(id, newLabel) =>
+          setHistoryRecords((prev) =>
+            prev.map((r) => (r.id === id ? { ...r, label: newLabel } : r)),
+          )
+        }
+        onDeleteRecord={(id) =>
+          setHistoryRecords((prev) => prev.filter((r) => r.id !== id))
+        }
+        onClearAll={() => setHistoryRecords([])}
       />
     </div>
   );

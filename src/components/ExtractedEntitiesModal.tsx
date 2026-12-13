@@ -1,6 +1,11 @@
 import { useMemo, useState } from "react";
-import { RotateCcw, Search, Sparkles, X } from "lucide-react";
+import { Clock, RotateCcw, Search, Sparkles, X } from "lucide-react";
 import { useSettings } from "../contexts/SettingsContext";
+import {
+  formatHistoryTime,
+  type ReplacementHistoryRecord,
+  type TermHistoryOption,
+} from "../lib/history";
 import type { DetectedEntityItem, PrivacyEntityType } from "../types/engine";
 import { makeEntityKey } from "./SmartPreviewPanel";
 
@@ -9,12 +14,19 @@ interface ExtractedEntitiesModalProps {
   detectedEntities: DetectedEntityItem[];
   selectedEntityKeys: Set<string>;
   customEntityMasks: Record<string, string>;
+  historyRecords?: ReplacementHistoryRecord[];
+  termHistoryIndex?: Map<string, TermHistoryOption[]>;
   disabled?: boolean;
   onClose: () => void;
   onToggleEntity: (key: string) => void;
   onToggleEntityGroup: (entityType: PrivacyEntityType, selectAll: boolean) => void;
   onChangeEntityMask: (key: string, mask: string) => void;
   onResetEntityMask: (key: string) => void;
+  onPickEntityHistory?: (key: string, mask: string) => void;
+  onApplyHistoryRecord?: (
+    record: ReplacementHistoryRecord,
+    mode: "align_and_merge" | "replace_rules",
+  ) => void;
 }
 
 const CATEGORY_ORDER: PrivacyEntityType[] = [
@@ -87,12 +99,16 @@ export function ExtractedEntitiesModal({
   detectedEntities,
   selectedEntityKeys,
   customEntityMasks,
+  historyRecords = [],
+  termHistoryIndex,
   disabled,
   onClose,
   onToggleEntity,
   onToggleEntityGroup,
   onChangeEntityMask,
   onResetEntityMask,
+  onPickEntityHistory,
+  onApplyHistoryRecord,
 }: ExtractedEntitiesModalProps) {
   const { locale } = useSettings();
   const isZh = locale === "zh-CN";
@@ -101,6 +117,17 @@ export function ExtractedEntitiesModal({
     PrivacyEntityType | "all"
   >("all");
   const [query, setQuery] = useState("");
+  const [selectedBatchId, setSelectedBatchId] = useState("");
+  const [recentPickedBatch, setRecentPickedBatch] = useState<{
+    eKey: string;
+    recordId: string;
+    recordLabel: string;
+  } | null>(null);
+
+  const entityValueSet = useMemo(
+    () => new Set(detectedEntities.map((e) => e.value.trim().toLowerCase())),
+    [detectedEntities],
+  );
 
   const groupedAll = useMemo(() => {
     const map: Partial<Record<PrivacyEntityType, DetectedEntityItem[]>> = {};
@@ -163,8 +190,8 @@ export function ExtractedEntitiesModal({
             </h2>
             <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
               {isZh
-                ? "按类别查看所有自动识别出的词，勾选需要脱敏的项，并可直接为任意词输入专属替换词。"
-                : "Browse all auto-detected terms by category, toggle items on/off, and customize the replacement for any term."}
+                ? "按类别查看所有自动识别出的词，勾选需要脱敏的项；有历史替换记录的词可直接点选不同版本，或一键套用整套历史方案。"
+                : "Browse auto-detected terms by category, pick from past replacement variants per term, or align the whole batch from history."}
             </p>
           </div>
           <button
@@ -177,21 +204,62 @@ export function ExtractedEntitiesModal({
           </button>
         </div>
 
-        {/* Search & Category Tabs */}
+        {/* Search, History Batch Switcher & Category Tabs */}
         <div className="space-y-3 border-b border-slate-200 bg-slate-50/70 px-6 py-3.5 dark:border-slate-800 dark:bg-slate-950/40">
-          <div className="relative">
-            <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
-            <input
-              type="text"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              placeholder={
-                isZh
-                  ? "搜索提取的原词或替换词..."
-                  : "Search extracted terms or replacements..."
-              }
-              className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs text-slate-800 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            />
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative min-w-[200px] flex-1">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder={
+                  isZh
+                    ? "搜索提取的原词或替换词..."
+                    : "Search extracted terms or replacements..."
+                }
+                className="w-full rounded-xl border border-slate-200 bg-white py-2 pr-3 pl-9 text-xs text-slate-800 outline-none focus:border-indigo-500 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+              />
+            </div>
+
+            {historyRecords.length > 0 && onApplyHistoryRecord && (
+              <div className="flex items-center gap-1.5">
+                <Clock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                <select
+                  disabled={disabled}
+                  value={selectedBatchId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setSelectedBatchId(id);
+                    const rec = historyRecords.find((r) => r.id === id);
+                    if (rec) {
+                      onApplyHistoryRecord(rec, "align_and_merge");
+                    }
+                  }}
+                  className="max-w-[260px] rounded-xl border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-xs font-medium text-amber-900 outline-none focus:border-amber-500 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200"
+                >
+                  <option value="">
+                    {isZh ? "一键套用历史方案..." : "Apply historical batch..."}
+                  </option>
+                  {historyRecords.map((rec) => {
+                    const hits = rec.pairs.filter((p) =>
+                      entityValueSet.has(p.find.trim().toLowerCase()),
+                    ).length;
+                    return (
+                      <option key={rec.id} value={rec.id}>
+                        {rec.label} ({formatHistoryTime(rec.timestamp, isZh)}
+                        {hits > 0
+                          ? isZh
+                            ? ` · 命中${hits}词`
+                            : ` · ${hits} hits`
+                          : ""}
+                        )
+                      </option>
+                    );
+                  })}
+                </select>
+              </div>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5">
@@ -287,74 +355,161 @@ export function ExtractedEntitiesModal({
                       const currentMask = isCustom
                         ? customEntityMasks[eKey]
                         : ent.suggested_mask;
+                      const histOptions =
+                        termHistoryIndex?.get(ent.value.trim().toLowerCase()) ??
+                        [];
+                      const showSyncBatch =
+                        recentPickedBatch && recentPickedBatch.eKey === eKey;
 
                       return (
                         <div
                           key={eKey}
-                          className={`flex flex-wrap items-center gap-3 px-4 py-2.5 text-xs transition ${
+                          className={`px-4 py-2.5 text-xs transition ${
                             checked
                               ? "bg-white dark:bg-slate-900"
-                              : "bg-slate-50/70 opacity-60 dark:bg-slate-950/40"
+                              : "bg-slate-50/70 opacity-75 dark:bg-slate-950/40"
                           }`}
                         >
-                          <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
-                            <input
-                              type="checkbox"
-                              disabled={disabled}
-                              checked={checked}
-                              onChange={() => onToggleEntity(eKey)}
-                              className="h-3.5 w-3.5 shrink-0 rounded border-slate-300 text-indigo-600"
-                            />
-                            <span
-                              className={`truncate font-mono font-medium ${
-                                checked
-                                  ? "text-slate-900 dark:text-slate-100"
-                                  : "text-slate-400 line-through"
-                              }`}
-                              title={ent.value}
-                            >
-                              {ent.value}
-                            </span>
-                            <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                              {ent.country} · ×{ent.count}
-                              {isZh
-                                ? ` · ${ent.file_count}文件`
-                                : ` · ${ent.file_count}f`}
-                            </span>
-                          </label>
-
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-slate-400">→</span>
-                            <input
-                              type="text"
-                              disabled={disabled || !checked}
-                              value={currentMask}
-                              onChange={(e) =>
-                                onChangeEntityMask(eKey, e.target.value)
-                              }
-                              placeholder={ent.suggested_mask}
-                              className={`w-44 rounded-lg border px-2.5 py-1 font-mono text-xs outline-none transition ${
-                                isCustom
-                                  ? "border-indigo-400 bg-indigo-50/50 text-indigo-900 focus:border-indigo-600 dark:border-indigo-500 dark:bg-indigo-950/40 dark:text-indigo-200"
-                                  : "border-slate-200 bg-slate-50 text-slate-700 focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
-                              }`}
-                            />
-                            {isCustom && (
-                              <button
-                                type="button"
+                          <div className="flex flex-wrap items-center gap-3">
+                            <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+                              <input
+                                type="checkbox"
                                 disabled={disabled}
-                                onClick={() => onResetEntityMask(eKey)}
-                                title={
-                                  isZh
-                                    ? `恢复默认替换词（${ent.suggested_mask}）`
-                                    : `Reset to default (${ent.suggested_mask})`
-                                }
-                                className="flex h-6 w-6 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-indigo-600 dark:hover:bg-slate-800 dark:hover:text-indigo-400"
+                                checked={checked}
+                                onChange={() => onToggleEntity(eKey)}
+                                className="h-3.5 w-3.5 shrink-0 rounded border-slate-300 text-indigo-600"
+                              />
+                              <span
+                                className={`truncate font-mono font-medium ${
+                                  checked
+                                    ? "text-slate-900 dark:text-slate-100"
+                                    : "text-slate-400 line-through"
+                                }`}
+                                title={ent.value}
                               >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                              </button>
-                            )}
+                                {ent.value}
+                              </span>
+                              <span className="shrink-0 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500 dark:bg-slate-800 dark:text-slate-400">
+                                {ent.country} · ×{ent.count}
+                                {isZh
+                                  ? ` · ${ent.file_count}文件`
+                                  : ` · ${ent.file_count}f`}
+                              </span>
+                            </label>
+
+                            <div className="flex items-center gap-1.5">
+                              <span className="text-slate-400">→</span>
+                              <input
+                                type="text"
+                                disabled={disabled || !checked}
+                                value={currentMask}
+                                onChange={(e) =>
+                                  onChangeEntityMask(eKey, e.target.value)
+                                }
+                                placeholder={ent.suggested_mask}
+                                className={`w-44 rounded-lg border px-2.5 py-1 font-mono text-xs outline-none transition ${
+                                  isCustom
+                                    ? "border-indigo-400 bg-indigo-50/50 text-indigo-900 focus:border-indigo-600 dark:border-indigo-500 dark:bg-indigo-950/40 dark:text-indigo-200"
+                                    : "border-slate-200 bg-slate-50 text-slate-700 focus:border-indigo-500 focus:bg-white dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                                }`}
+                              />
+                              {isCustom && (
+                                <button
+                                  type="button"
+                                  disabled={disabled}
+                                  onClick={() => onResetEntityMask(eKey)}
+                                  title={
+                                    isZh
+                                      ? `恢复默认替换词（${ent.suggested_mask}）`
+                                      : `Reset to default (${ent.suggested_mask})`
+                                  }
+                                  className="flex h-6 w-6 items-center justify-center rounded-md text-slate-400 hover:bg-slate-100 hover:text-indigo-600 dark:hover:bg-slate-800 dark:hover:text-indigo-400"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </button>
+                              )}
+                            </div>
                           </div>
+
+                          {histOptions.length > 0 && (
+                            <div className="mt-1.5 flex flex-wrap items-center gap-1.5 pl-6">
+                              <span className="inline-flex items-center gap-1 text-[10px] text-amber-700 dark:text-amber-400">
+                                <Clock className="h-2.5 w-2.5" />
+                                {isZh ? "历史替换:" : "History:"}
+                              </span>
+                              {histOptions.slice(0, 6).map((opt) => {
+                                const isActive =
+                                  checked && currentMask === opt.replace;
+                                return (
+                                  <button
+                                    key={`${opt.recordId}-${opt.replace}`}
+                                    type="button"
+                                    disabled={disabled}
+                                    onClick={() => {
+                                      if (onPickEntityHistory) {
+                                        onPickEntityHistory(eKey, opt.replace);
+                                      } else {
+                                        onChangeEntityMask(eKey, opt.replace);
+                                      }
+                                      if (
+                                        opt.pairCount > 1 &&
+                                        onApplyHistoryRecord
+                                      ) {
+                                        setRecentPickedBatch({
+                                          eKey,
+                                          recordId: opt.recordId,
+                                          recordLabel: opt.recordLabel,
+                                        });
+                                      } else {
+                                        setRecentPickedBatch(null);
+                                      }
+                                    }}
+                                    title={
+                                      isZh
+                                        ? `来自「${opt.recordLabel}」(${formatHistoryTime(opt.timestamp, true)})`
+                                        : `From "${opt.recordLabel}" (${formatHistoryTime(opt.timestamp, false)})`
+                                    }
+                                    className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] transition ${
+                                      isActive
+                                        ? "bg-indigo-600 font-semibold text-white"
+                                        : "border border-amber-200 bg-amber-50/70 text-amber-900 hover:bg-amber-100 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-200"
+                                    }`}
+                                  >
+                                    {opt.replace}
+                                    <span className="ml-1 opacity-65">
+                                      ({opt.recordLabel})
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                              {showSyncBatch && onApplyHistoryRecord && (
+                                <button
+                                  type="button"
+                                  disabled={disabled}
+                                  onClick={() => {
+                                    const rec = historyRecords.find(
+                                      (r) =>
+                                        r.id === recentPickedBatch.recordId,
+                                    );
+                                    if (rec) {
+                                      onApplyHistoryRecord(
+                                        rec,
+                                        "align_and_merge",
+                                      );
+                                      setSelectedBatchId(rec.id);
+                                    }
+                                    setRecentPickedBatch(null);
+                                  }}
+                                  className="inline-flex items-center gap-0.5 rounded-md bg-indigo-100 px-2 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-200 dark:bg-indigo-950 dark:text-indigo-300"
+                                >
+                                  <Sparkles className="h-2.5 w-2.5" />
+                                  {isZh
+                                    ? `同步「${recentPickedBatch.recordLabel}」其余词`
+                                    : `Sync rest of "${recentPickedBatch.recordLabel}"`}
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })}

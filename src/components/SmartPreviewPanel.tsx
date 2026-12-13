@@ -1,5 +1,9 @@
-import { CopyCheck, FileSearch, SlidersHorizontal, Table2 } from "lucide-react";
+import { Clock, CopyCheck, FileSearch, SlidersHorizontal, Table2 } from "lucide-react";
 import { useSettings } from "../contexts/SettingsContext";
+import {
+  formatHistoryTime,
+  type ReplacementHistoryRecord,
+} from "../lib/history";
 import type {
   DetectedEntityItem,
   PrivacyEntityType,
@@ -13,6 +17,7 @@ interface SmartPreviewPanelProps {
   detectedEntities: DetectedEntityItem[];
   selectedEntityKeys: Set<string>;
   customEntityMasks?: Record<string, string>;
+  historyRecords?: ReplacementHistoryRecord[];
   disabled?: boolean;
   onChangeColumnStrategy: (colKey: string, strategy: TableColumnStrategy) => void;
   onSyncSchemaStrategy: (
@@ -23,6 +28,10 @@ interface SmartPreviewPanelProps {
   onToggleEntity: (key: string) => void;
   onToggleEntityGroup: (entityType: PrivacyEntityType, selectAll: boolean) => void;
   onOpenEntityModal?: () => void;
+  onApplyHistoryRecord?: (
+    record: ReplacementHistoryRecord,
+    mode: "align_and_merge" | "replace_rules",
+  ) => void;
 }
 
 export function makeColumnKey(col: TableColumnProfile): string {
@@ -50,12 +59,14 @@ export function SmartPreviewPanel({
   detectedEntities,
   selectedEntityKeys,
   customEntityMasks,
+  historyRecords = [],
   disabled,
   onChangeColumnStrategy,
   onSyncSchemaStrategy,
   onToggleEntity,
   onToggleEntityGroup,
   onOpenEntityModal,
+  onApplyHistoryRecord,
 }: SmartPreviewPanelProps) {
   const { locale } = useSettings();
   const isZh = locale === "zh-CN";
@@ -231,12 +242,51 @@ export function SmartPreviewPanel({
                 ? `区域 B · 文档与备注自动识别的隐私实体（去重共 ${detectedEntities.length} 项）`
                 : `Zone B · Auto-Detected Document Entities (${detectedEntities.length} unique)`}
             </h2>
-            <div className="flex items-center gap-2">
-              <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                {isZh
-                  ? "勾选的实体将在脱敏时自动替换"
-                  : "Checked entities will be masked on Apply"}
-              </span>
+            <div className="flex flex-wrap items-center gap-2">
+              {historyRecords.length > 0 && onApplyHistoryRecord && (
+                <div className="inline-flex items-center gap-1">
+                  <Clock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
+                  <select
+                    disabled={disabled}
+                    defaultValue=""
+                    onChange={(e) => {
+                      const rec = historyRecords.find(
+                        (r) => r.id === e.target.value,
+                      );
+                      if (rec) {
+                        onApplyHistoryRecord(rec, "align_and_merge");
+                      }
+                      e.target.value = "";
+                    }}
+                    className="max-w-[200px] rounded-lg border border-amber-200 bg-amber-50/80 px-2 py-1 text-[11px] font-medium text-amber-900 outline-none focus:border-amber-500 dark:border-amber-900 dark:bg-amber-950/60 dark:text-amber-200"
+                  >
+                    <option value="">
+                      {isZh ? "套用历史方案..." : "Apply history batch..."}
+                    </option>
+                    {historyRecords.map((rec) => {
+                      const entSet = new Set(
+                        detectedEntities.map((de) =>
+                          de.value.trim().toLowerCase(),
+                        ),
+                      );
+                      const hits = rec.pairs.filter((p) =>
+                        entSet.has(p.find.trim().toLowerCase()),
+                      ).length;
+                      return (
+                        <option key={rec.id} value={rec.id}>
+                          {rec.label} ({formatHistoryTime(rec.timestamp, isZh)}
+                          {hits > 0
+                            ? isZh
+                              ? ` · 命中${hits}`
+                              : ` · ${hits} hits`
+                            : ""}
+                          )
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
+              )}
               {onOpenEntityModal && (
                 <button
                   type="button"
