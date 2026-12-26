@@ -8,6 +8,7 @@ Uses 100% offline OS-native OCR (zero extra model downloads, zero Sidecar bloat)
 from __future__ import annotations
 
 import json
+import math
 import platform
 import shutil
 import subprocess
@@ -75,8 +76,29 @@ function run(argv) {
             var cand = cands.objectAtIndex(0);
             var text = ObjC.unwrap(cand.string);
             var bb = obs.boundingBox;
+            // Vision reports ranges in UTF-16 offsets. Use real glyph boxes, never
+            // a fraction of the line width (mixed CJK and digits are common).
+            var words = [];
+            try {
+                for (var k = 0; k < text.length; ) {
+                    var size = /[\uD800-\uDBFF]/.test(text[k]) ? 2 : 1;
+                    var glyph = text.substr(k, size);
+                    if (!/\s/.test(glyph)) {
+                        var part = cand.boundingBoxForRangeError($.NSMakeRange(k, size), Ref());
+                        if (!part || part.isNil()) { words = []; break; }
+                        var box = part.boundingBox;
+                        if (box.size.width <= 0 || box.size.height <= 0) { words = []; break; }
+                        words.push({text: glyph, x: box.origin.x, y: box.origin.y,
+                                    w: box.size.width, h: box.size.height});
+                    }
+                    k += size;
+                }
+            } catch (unavailable) {
+                words = [];
+            }
             results.push({
                 text: text,
+                words: words,
                 x: bb.origin.x,
                 y: bb.origin.y,
                 w: bb.size.width,
@@ -181,17 +203,23 @@ def _ocr_macos_vision(file_path: Path, width: int, height: int) -> list[OcrLine]
             return None
         raw_items = parsed.get("items", [])
         lines: list[OcrLine] = []
+        def pixel_box(item: dict[str, Any]) -> tuple[int, int, int, int]:
+            # Vision uses normalized coordinates relative to the bottom left.
+            return (
+                max(0, math.floor(item["x"] * width)),
+                max(0, math.floor((1 - item["y"] - item["h"]) * height)),
+                min(width, math.ceil((item["x"] + item["w"]) * width)),
+                min(height, math.ceil((1 - item["y"]) * height)),
+            )
+
         for item in raw_items:
             text = str(item.get("text", "")).strip()
             if not text:
                 continue
-            # Apple Vision uses normalized bottom-left coordinates (0..1)
-            x0 = max(0, int(item["x"] * width))
-            x1 = min(width, int((item["x"] + item["w"]) * width))
-            y0 = max(0, int((1.0 - (item["y"] + item["h"])) * height))
-            y1 = min(height, int((1.0 - item["y"]) * height))
-            if x1 > x0 and y1 > y0:
-                lines.append(OcrLine(text=text, box=(x0, y0, x1, y1)))
+            box = pixel_box(item)
+            if box[2] > box[0] and box[3] > box[1]:
+                words = [OcrWord(part["text"], pixel_box(part)) for part in item.get("words", [])]
+                lines.append(OcrLine(text=text, box=box, words=words))
         return lines
 
 
@@ -319,8 +347,11 @@ def _redaction_box_for_match(
       the full line bounding box so zero sensitive pixels can leak.
     """
     x0, y0, x1, y1 = line.box
-    pad_x = max(4, int((y1 - y0) * 0.14))
-    pad_y = max(3, int((y1 - y0) * 0.12))
+    # On sideways scans the height is the length of the entire line. Padding
+    # based on that dimension can destroy adjacent rows of unrelated data.
+    thickness = min(x1 - x0, y1 - y0)
+    pad_x = max(4, int(thickness * 0.14))
+    pad_y = max(3, int(thickness * 0.12))
 
     if line.words:
         # Map each word to its character span inside line.text
@@ -328,7 +359,7 @@ def _redaction_box_for_match(
         matched_boxes: list[tuple[int, int, int, int]] = []
         for w in line.words:
             pos = line.text.find(w.text, cursor)
-            if pos == -1:
+            if pos == -1 or line.text[cursor:pos].strip():
                 matched_boxes = []
                 break
             w_end = pos + len(w.text)
@@ -336,7 +367,7 @@ def _redaction_box_for_match(
             if w_end > start and pos < end:
                 matched_boxes.append(w.box)
 
-        if matched_boxes:
+        if matched_boxes and not line.text[cursor:].strip():
             ux0 = min(b[0] for b in matched_boxes)
             uy0 = min(b[1] for b in matched_boxes)
             ux1 = max(b[2] for b in matched_boxes)

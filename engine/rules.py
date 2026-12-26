@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from typing import Sequence
@@ -96,6 +97,13 @@ class ReplacementEngine:
             last = m.end
         parts.append(text[last:])
         return "".join(parts), counts
+
+    def replace_name(self, name: str) -> tuple[str, dict[str, int]]:
+        """Use a visible full-width star in names on Windows, where * is illegal."""
+        replaced, hits = self.replace_text(name)
+        if hits and os.name == "nt":
+            replaced = replaced.replace("*", "＊")
+        return replaced, hits
 
     def find_reverse_ambiguities(
         self, extra_blocked_replacements: set[str] | None = None

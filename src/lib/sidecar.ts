@@ -40,6 +40,12 @@ export async function pickFolder(title = "选择文件夹"): Promise<string | nu
   return typeof selected === "string" ? selected : null;
 }
 
+export async function pickSourceFile(title: string): Promise<string | null> {
+  if (!isTauriRuntime()) throw new Error("请在桌面应用中选择文件。");
+  const selected = await open({ title, directory: false, multiple: false });
+  return typeof selected === "string" ? selected : null;
+}
+
 export async function pickMapFile(): Promise<string | null> {
   if (!isTauriRuntime()) {
     throw new Error("当前为浏览器预览模式，请通过 `npm run tauri dev` 在桌面窗口中调用系统文件选择器。");

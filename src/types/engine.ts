@@ -49,6 +49,7 @@ export interface TableColumnStrategyInput {
 
 export interface TaskConfigPayload {
   source_dir: string;
+  source_revision?: string;
   output_dir?: string;
   rules: Array<{
     find: string;
@@ -109,6 +110,7 @@ export interface DirPreviewItem {
   original_name: string;
   proposed_name: string;
   hits: Record<string, number>;
+  auto_entity_count?: number;
 }
 
 export interface FilePreviewItem {
@@ -119,6 +121,8 @@ export interface FilePreviewItem {
   name_hits: Record<string, number>;
   content_hits: Record<string, number>;
   content_hit_count: number;
+  auto_entity_count?: number;
+  column_count?: number;
   supported_document: boolean;
   warnings: EngineWarning[];
 }
@@ -139,6 +143,22 @@ export interface TableColumnProfile {
   samples: Array<{ original: string; masked: string }>;
 }
 
+export interface EntityLocation {
+  path: string;
+  page?: number | null;
+  source?:
+    | "name"
+    | "text"
+    | "pdf"
+    | "ocr"
+    | "field"
+    | "annotation"
+    | "link"
+    | "bookmark"
+    | "attachment"
+    | "excel";
+}
+
 export interface DetectedEntityItem {
   entity_type: PrivacyEntityType;
   value: string;
@@ -146,10 +166,14 @@ export interface DetectedEntityItem {
   country: string;
   count: number;
   file_count: number;
+  review_only?: boolean;
+  variants?: string[];
+  locations?: EntityLocation[];
 }
 
 export interface ScanResult {
   source_dir: string;
+  source_revision: string;
   output_dir: string;
   summary: {
     total_dirs_scanned: number;

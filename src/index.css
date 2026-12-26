@@ -7,7 +7,33 @@
   body,
   #root {
     height: 100%;
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
+    font-family:
+      -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC",
       "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
   }
+}
+
+button:not(:disabled),
+summary {
+  cursor: pointer;
+}
+input[type="checkbox"] {
+  accent-color: #4f46e5;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+button:focus-visible,
+summary:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: 2px solid #818cf8;
+  outline-offset: 2px;
+}
+.dark {
+  color-scheme: dark;
+}
+html {
+  scroll-padding-bottom: 88px;
 }

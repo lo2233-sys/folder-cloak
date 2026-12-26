@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import os
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pymupdf
 
 from engine.handlers import HandlerResult
+from engine.handlers.pdf_text import native_page_text, ocr_page_text
 from engine.metadata import clear_pdf_metadata
 from engine.protocol import TaskOptions
-from engine.rules import ReplacementEngine
+from engine.rules import ReplacementEngine, merge_counts
 
 
 def _is_ascii(text: str) -> bool:
@@ -117,11 +119,72 @@ def _filter_case_sensitive_rects(
     return [rects[idx] for idx in sorted(matched_indices)]
 
 
+TextConsumer = Callable[[str, int | None, str], None]
+
+
+def _process_fields(
+    page: pymupdf.Page, page_idx: int, engine: ReplacementEngine,
+    result: HandlerResult, dry_run: bool, on_text: TextConsumer | None,
+) -> bool:
+    changed = False
+    doc = page.parent
+    for field in page.widgets() or ():
+        if field.field_type not in (
+            pymupdf.PDF_WIDGET_TYPE_TEXT, pymupdf.PDF_WIDGET_TYPE_COMBOBOX,
+            pymupdf.PDF_WIDGET_TYPE_LISTBOX,
+        ):
+            continue
+        label = field.field_label or field.field_name or ""
+        value = str(field.field_value or "")
+        if on_text and value:
+            on_text(f"{label}：{value}", page_idx, "field")
+        replacement, hits = engine.replace_text(value)
+        merge_counts(result.hits, hits)
+        try:
+            if field.field_type != pymupdf.PDF_WIDGET_TYPE_TEXT:
+                # Choice lists can hold original values even after editing the selection.
+                if hits or on_text or value:
+                    result.warnings.append({
+                        "code": "pdf_choice_review", "page": page_idx,
+                        "message": f"第 {page_idx} 页含下拉或列表选项，选项内容需要手动核对",
+                    })
+                continue
+            if hits and not dry_run and replacement != value:
+                field.field_value = replacement
+                field.update()
+                changed = True
+            # A form reset can otherwise reveal a second copy of the value.
+            xref = field.xref
+            seen = set()
+            while xref and xref not in seen:
+                seen.add(xref)
+                kind, default = doc.xref_get_key(xref, "DV")
+                if kind == "string" and default:
+                    if on_text and default != value:
+                        on_text(f"{label}：{default}", page_idx, "field")
+                    new_default, counts = engine.replace_text(default)
+                    if default != value:
+                        merge_counts(result.hits, counts)
+                    if not dry_run and counts and new_default != default:
+                        doc.xref_set_key(xref, "DV", pymupdf.get_pdf_str(new_default))
+                        changed = True
+                parent_kind, ref = doc.xref_get_key(xref, "Parent")
+                xref = int(ref.split()[0]) if parent_kind == "xref" else 0
+        except Exception:
+            result.warnings.append({
+                "code": "pdf_field_review", "page": page_idx,
+                "message": f"第 {page_idx} 页有表单内容无法完整处理，请核对字段值和默认值",
+            })
+    return changed
+
+
 def process_pdf(
     file_path: Path,
     engine: ReplacementEngine,
     options: TaskOptions,
     dry_run: bool = False,
+    on_text: TextConsumer | None = None,
+    on_page: Callable[[int, int], None] | None = None,
 ) -> HandlerResult:
     result = HandlerResult()
     doc = pymupdf.open(str(file_path))
@@ -130,73 +193,81 @@ def process_pdf(
         any_redacted = False
 
         for page_idx, page in enumerate(doc, start=1):
-            extracted_text = (page.get_text("text") or "").strip()
-            if len(extracted_text) < options.scanned_pdf_min_chars:
-                result.warnings.append(
-                    {
-                        "code": "pdf_suspected_scan",
-                        "message": (
-                            f"第 {page_idx} 页可提取文本极少（{len(extracted_text)} 字符），"
-                            "疑似扫描件需人工复核"
-                        ),
-                        "page": page_idx,
-                        "char_count": len(extracted_text),
-                    }
-                )
+            if on_page:
+                on_page(page_idx, len(doc))
+            native = native_page_text(page)
+            extracted_text = native.text.strip()
+            if on_text and extracted_text:
+                on_text(native.text, page_idx, "pdf")
+            ocr = None
+            status = None
+            if options.replace_content and (engine.has_rules or on_text or options.auto_detect):
+                try:
+                    ocr, status = ocr_page_text(page, native)
+                except Exception:
+                    status = "pdf_ocr_error"
+                if on_text and ocr:
+                    on_text(ocr.text, page_idx, "ocr")
+            if status:
+                detail = {
+                    "pdf_ocr_unavailable": "系统离线文字识别不可用，图片内容未检查，请手动核对",
+                    "pdf_ocr_error": "图片文字识别失败，请手动核对图片区域",
+                    "pdf_ocr_empty": "没有从图片中读到文字，请核对是否有遗漏",
+                    "pdf_ocr_review": "已用离线识别读取图片，手写字、模糊字和遮盖范围仍需核对",
+                }[status]
+                result.warnings.append({"code": status, "message": f"第 {page_idx} 页{detail}", "page": page_idx})
+            if len(extracted_text) < options.scanned_pdf_min_chars and (not status or not page.get_image_info()):
+                result.warnings.append({
+                    "code": "pdf_suspected_scan",
+                    "message": f"第 {page_idx} 页文字很少，请核对是否有未识别的内容",
+                    "page": page_idx,
+                    "char_count": len(extracted_text),
+                })
 
-            if not (options.replace_content and engine.has_rules):
-                continue
-
-            page_has_annot = False
             claimed_rects: list[pymupdf.Rect] = []
-            for rule in engine.rules:
-                rects = page.search_for(rule.find)
-                if not rects:
-                    continue
 
-                # Filter out sub-rects already claimed by a longer, higher-priority rule
-                unclaimed: list[pymupdf.Rect] = [
-                    r
-                    for r in rects
-                    if not any(
-                        r.intersects(c)
-                        and r.get_area() > 0
-                        and (r & c).get_area() / r.get_area() > 0.5
-                        for c in claimed_rects
+            def claim(rects: list[pymupdf.Rect], find: str, replace: str) -> None:
+                # Avoid drawing over an earlier hit or redacting twice when a
+                # native text layer is present on a scan.
+                fresh = [
+                    rect for rect in rects if not any(
+                        (rect & prior).get_area() > rect.get_area() * 0.5
+                        for prior in claimed_rects
                     )
                 ]
-                if not unclaimed:
-                    continue
-
-                if rule.case_sensitive:
-                    matched_rects = _filter_case_sensitive_rects(
-                        page, unclaimed, rule.find
-                    )
-                else:
-                    matched_rects = unclaimed
-
-                if not matched_rects:
-                    continue
-
-                claimed_rects.extend(matched_rects)
-                result.hits[rule.find] = result.hits.get(rule.find, 0) + len(
-                    matched_rects
-                )
-
+                if not fresh:
+                    return
+                claimed_rects.extend(fresh)
+                result.hits[find] = result.hits.get(find, 0) + 1
                 if not dry_run:
-                    for r in matched_rects:
-                        _add_safe_redaction(
-                            page,
-                            r,
-                            rule.replace,
-                            options.pdf_redact_fallback,
-                        )
-                    page_has_annot = True
+                    for index, rect in enumerate(fresh):
+                        _add_safe_redaction(page, rect, replace if index == 0 else "", options.pdf_redact_fallback)
 
-            if page_has_annot and not dry_run:
-                # Physically erase underlying text characters AND overlapping raster image pixels
-                # so OCR-layered scanned PDFs cannot leak the original image bytes!
+            if options.replace_content and engine.has_rules:
+                for layer in (native, ocr):
+                    if layer is None:
+                        continue
+                    for match, boxes in layer.matches(engine):
+                        claim(boxes, match.rule_find, match.replacement)
+
+                # MuPDF additionally understands manual phrases wrapped across
+                # lines, and hyphenation that does not appear in a literal match.
+                for rule in engine.rules:
+                    if not native.text or (not any(c.isspace() for c in rule.find) and "-\n" not in native.text):
+                        continue
+                    if page.annot_xrefs() and _normalize_ws(rule.find).lower() not in _normalize_ws(native.text).lower():
+                        continue
+                    rects = page.search_for(rule.find)
+                    if rule.case_sensitive:
+                        rects = _filter_case_sensitive_rects(page, rects, rule.find)
+                    for rect in rects:
+                        claim([rect], rule.find, rule.replace)
+
+            if claimed_rects and not dry_run:
                 page.apply_redactions(images=pymupdf.PDF_REDACT_IMAGE_PIXELS)
+                any_redacted = True
+
+            if options.replace_content and _process_fields(page, page_idx, engine, result, dry_run, on_text):
                 any_redacted = True
 
             # Process PDF annotations (sticky notes, FreeText, popups, stamps) & URI links
@@ -210,6 +281,8 @@ def process_pdf(
                         val = info.get(field_key) or ""
                         if not val:
                             continue
+                        if on_text:
+                            on_text(val, page_idx, "annotation")
                         if options.replace_content and engine.has_rules:
                             new_val, counts = engine.replace_text(val)
                             if counts:
@@ -236,10 +309,12 @@ def process_pdf(
                             )
                     annot = next_annot
 
-                if options.replace_content and engine.has_rules:
+                if options.replace_content and (engine.has_rules or on_text):
                     for link in page.get_links() or []:
                         uri = link.get("uri")
                         if isinstance(uri, str) and uri:
+                            if on_text:
+                                on_text(uri, page_idx, "link")
                             new_uri, counts = engine.replace_text(uri)
                             if counts:
                                 for rk, rv in counts.items():
@@ -250,10 +325,13 @@ def process_pdf(
                                         page.update_link(link)
                                         any_redacted = True
                                     except Exception:
-                                        pass
+                                        result.warnings.append({
+                                            "code": "pdf_link_review", "page": page_idx,
+                                            "message": f"第 {page_idx} 页链接未能更新，请人工核对",
+                                        })
 
         # Process PDF Bookmarks / Table of Contents (outlines)
-        if options.replace_content and engine.has_rules:
+        if options.replace_content and (engine.has_rules or on_text):
             toc = doc.get_toc(simple=False)
             if toc:
                 toc_changed = False
@@ -262,6 +340,8 @@ def process_pdf(
                     entry_copy = list(entry)
                     title = str(entry_copy[1] or "")
                     if title:
+                        if on_text:
+                            on_text(title, entry_copy[2] if entry_copy[2] > 0 else None, "bookmark")
                         new_title, counts = engine.replace_text(title)
                         if counts:
                             for rk, rv in counts.items():
@@ -284,6 +364,10 @@ def process_pdf(
                     emb_info = {}
                 emb_filename = str(emb_info.get("filename") or emb_name)
                 emb_desc = str(emb_info.get("desc") or "")
+                if on_text:
+                    for field in dict.fromkeys((emb_name, emb_filename, emb_desc)):
+                        if field:
+                            on_text(field, None, "attachment")
                 new_key = emb_name
                 new_fname = emb_filename
                 new_desc = emb_desc

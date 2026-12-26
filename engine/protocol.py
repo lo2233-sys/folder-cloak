@@ -103,6 +103,7 @@ class TaskConfig:
     options: TaskOptions = field(default_factory=TaskOptions)
     exclude_paths: set[str] = field(default_factory=set)
     table_column_strategies: list[dict[str, Any]] = field(default_factory=list)
+    source_revision: str | None = None
 
     @classmethod
     def from_file(cls, config_path: Path) -> "TaskConfig":
@@ -114,7 +115,10 @@ class TaskConfig:
         source_str = raw.get("source_dir")
         if not source_str:
             raise ValueError("Missing required field 'source_dir' in task config.")
-        source_dir = Path(source_str).expanduser().resolve()
+        selected = Path(source_str).expanduser()
+        if selected.is_symlink() and selected.is_file():
+            raise ValueError("请选择原始文件，不能通过符号链接处理单个文件。")
+        source_dir = selected.resolve()
 
         output_str = raw.get("output_dir")
         if output_str:
@@ -122,7 +126,7 @@ class TaskConfig:
         else:
             # Auto-increment default output directory so repeat runs never collide
             # with existing folders or overwrite a previously saved sibling cloak_map.json.
-            base_name = f"{source_dir.name}_masked"
+            base_name = "File_masked" if source_dir.is_file() else f"{source_dir.name}_masked"
             candidate = source_dir.parent / base_name
             counter = 2
             while (
@@ -206,6 +210,7 @@ class TaskConfig:
             options=options,
             exclude_paths=exclude_paths,
             table_column_strategies=table_column_strategies,
+            source_revision=raw.get("source_revision"),
         )
 
     def to_serializable_rules(self) -> list[dict[str, Any]]:

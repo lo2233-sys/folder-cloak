@@ -4,12 +4,14 @@ auto-detected 6-country privacy entities, and large Excel column profiling.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
 
+from engine.contacts import contact_key
 from engine.handlers import (
     LEGACY_OFFICE_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
@@ -17,10 +19,12 @@ from engine.handlers import (
     process_document,
 )
 from engine.handlers.image_handler import IMAGE_EXTENSIONS, extract_image_ocr_text
+from engine.handlers.pdf_handler import process_pdf
 from engine.handlers.text_handler import TEXT_EXTENSIONS, _read_text_with_encoding
 from engine.privacy_detector import PrivacyDetector, extract_rare_term_candidates
 from engine.protocol import (
     TaskConfig,
+    TaskOptions,
     emit_progress,
     emit_warning,
 )
@@ -50,6 +54,51 @@ def _is_excluded(rel_posix: str, exclude_paths: set[str]) -> bool:
     return False
 
 
+def source_entries(source: Path):
+    """Never walk the parent of a single selected file."""
+    if source.is_file():
+        if is_cloak_map_file(source.name) or source.is_symlink():
+            raise ValueError("请选择原始文件，不能选择还原映射表或符号链接。")
+        yield source.parent, [], [source.name]
+        return
+    if not source.is_dir():
+        raise FileNotFoundError("找不到所选文件或文件夹，请重新选择。")
+
+    def unreadable(error: OSError) -> None:
+        raise error
+
+    yield from os.walk(source, topdown=True, followlinks=False, onerror=unreadable)
+
+
+def source_revision(root: Path) -> str:
+    """Detect folder changes between review and export without storing a second copy."""
+    signature = hashlib.blake2b(digest_size=16)
+
+    signature.update(os.fsencode(root))
+    for directory, dirs, files in source_entries(root):
+        dirs.sort()
+        for name in [*dirs, *sorted(files)]:
+            entry = Path(directory) / name
+            stat = entry.lstat()
+            # Length-independent delimiter; filenames cannot contain NUL.
+            signature.update(os.fsencode(entry))
+            signature.update(f"\0{stat.st_mode},{stat.st_size},{stat.st_mtime_ns}\0".encode())
+    return signature.hexdigest()
+
+
+def pdf_progress(stage: str, path: str, current: int, total: int):
+    def report(page: int, pages: int) -> None:
+        emit_progress(
+            stage,
+            current * pages + page - 1,
+            total * pages,
+            path=path,
+            message=f"正在读取 PDF 第 {page} / {pages} 页",
+        )
+
+    return report
+
+
 def _preview_name(
     name: str,
     is_dir: bool,
@@ -63,17 +112,15 @@ def _preview_name(
             return name, {}
         if opts.anonymous_mode:
             return f"{opts.anonymous_dir_prefix}{counter:03d}", {"__anonymous__": 1}
-        return engine.replace_text(name)
+        return engine.replace_name(name)
 
     if not opts.rename_files:
         return name, {}
     if opts.anonymous_mode:
         stem_path = Path(name)
         suffix = stem_path.suffix
-        return f"{opts.anonymous_file_prefix}{counter:03d}{suffix}", {
-            "__anonymous__": 1
-        }
-    return engine.replace_text(name)
+        return f"{opts.anonymous_file_prefix}{counter:03d}{suffix}", {"__anonymous__": 1}
+    return engine.replace_name(name)
 
 
 def _extract_document_text_for_auto_detect(
@@ -98,16 +145,20 @@ def _extract_document_text_for_auto_detect(
 
             def _extract_docx_tables(tables: Any, seen: set[Any]) -> None:
                 for table in tables:
+                    rows = []
                     for row in table.rows:
+                        cells = []
                         for cell in row.cells:
                             tc = cell._tc
                             if tc in seen:
+                                cells.append("")
                                 continue
                             seen.add(tc)
-                            if cell.text:
-                                chunks.append(cell.text)
+                            cells.append(cell.text)
                             if cell.tables:
                                 _extract_docx_tables(cell.tables, seen)
+                        rows.append("\t".join(cells))
+                    chunks.append("\n".join(rows))
 
             for p in doc.paragraphs:
                 if p.text:
@@ -120,8 +171,12 @@ def _extract_document_text_for_auto_detect(
                         chunks.append(txt)
             for sec in doc.sections:
                 for hf in (
-                    sec.header, sec.first_page_header, sec.even_page_header,
-                    sec.footer, sec.first_page_footer, sec.even_page_footer,
+                    sec.header,
+                    sec.first_page_header,
+                    sec.even_page_header,
+                    sec.footer,
+                    sec.first_page_footer,
+                    sec.even_page_footer,
                 ):
                     if hf is None or hf.is_linked_to_previous:
                         continue
@@ -136,6 +191,7 @@ def _extract_document_text_for_auto_detect(
                     if root is None and tp is not None and getattr(tp, "blob", None):
                         try:
                             from lxml import etree
+
                             root = etree.fromstring(tp.blob)
                         except Exception:
                             root = None
@@ -159,10 +215,12 @@ def _extract_document_text_for_auto_detect(
                     if getattr(shape, "has_text_frame", False) and shape.text_frame.text:
                         chunks.append(shape.text_frame.text)
                     if getattr(shape, "has_table", False):
-                        for row in shape.table.rows:
-                            for cell in row.cells:
-                                if cell.text_frame.text:
-                                    chunks.append(cell.text_frame.text)
+                        chunks.append(
+                            "\n".join(
+                                "\t".join(cell.text_frame.text for cell in row.cells)
+                                for row in shape.table.rows
+                            )
+                        )
                     if getattr(shape, "has_chart", False):
                         try:
                             cs = shape.chart._chartSpace
@@ -183,16 +241,14 @@ def _extract_document_text_for_auto_detect(
                 for layout in master.slide_layouts:
                     _extract_ppt_shapes(layout.shapes)
         elif ext == ".pdf":
-            import pymupdf
-
-            doc = pymupdf.open(str(file_path))
-            try:
-                for page in doc:
-                    txt = page.get_text("text") or ""
-                    if txt.strip():
-                        chunks.append(txt)
-            finally:
-                doc.close()
+            result = process_pdf(
+                file_path,
+                ReplacementEngine([]),
+                TaskOptions(),
+                dry_run=True,
+                on_text=lambda text, page, source: chunks.append(text),
+            )
+            warnings.extend(result.warnings)
         elif ext in IMAGE_EXTENSIONS:
             ocr_chunks = extract_image_ocr_text(file_path)
             if ocr_chunks is None:
@@ -205,16 +261,17 @@ def _extract_document_text_for_auto_detect(
             else:
                 chunks.extend(ocr_chunks)
     except Exception:
-        pass
+        warnings.append(
+            {"code": "detection_incomplete", "message": "无法完整读取文档，请手动核对敏感信息"}
+        )
     return chunks, warnings
 
 
 def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
     """Perform a non-destructive Dry-Run scan of config.source_dir."""
-    source_dir = config.source_dir
-    if not source_dir.exists() or not source_dir.is_dir():
-        raise FileNotFoundError(f"Source directory does not exist: {source_dir}")
-
+    source = config.source_dir
+    source_dir = source.parent if source.is_file() else source
+    revision = source_revision(source)
     engine = ReplacementEngine(config.rules)
     detector = (
         PrivacyDetector(
@@ -229,7 +286,7 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
     dirs: list[Path] = []
     warnings_summary: list[dict[str, Any]] = []
 
-    for dirpath, dirnames, filenames in os.walk(source_dir, topdown=True, followlinks=False):
+    for dirpath, dirnames, filenames in source_entries(source):
         dirnames.sort()
         filenames.sort()
         base = Path(dirpath)
@@ -290,27 +347,58 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
     table_columns: list[dict[str, Any]] = []
     # (entity_type, value) -> {entity_type, value, suggested_mask, country, count, files: set}
     entity_agg: dict[tuple[str, str], dict[str, Any]] = {}
-    # (text, file_rel, is_high_signal_slot) for offline statistical rare-term extraction
+    # Collect only when the user requested project/site aliases.
     rare_corpus: list[tuple[str, str, bool]] = []
 
-    def _record_entities(text_chunk: str, file_rel: str) -> None:
-        if detector is None or not text_chunk:
+    include_aliases = detector is not None and "other" in detector.enabled_types
+    detected_by_path: dict[str, set[tuple[str, str]]] = {}
+
+    def _record_entities(text: str, rel: str, page: int | None = None, source: str = "text") -> None:
+        if detector is None or not text:
             return
-        for ent in detector.extract(text_chunk):
-            key = (ent.entity_type, ent.value)
-            item = entity_agg.get(key)
-            if item is None:
-                entity_agg[key] = {
+        if include_aliases:
+            rare_corpus.append((text, rel, source == "name"))
+        for ent in detector.extract(
+            text, ocr=source == "ocr", standalone=source not in {"name", "excel"}
+        ):
+            # Keep raw spellings for exact replacement. A name split by PDF glyph
+            # spacing or a phone with/without separators is one review decision.
+            identity = contact_key(ent.value) if ent.entity_type in {"phone", "person"} else ent.value
+            key = (ent.entity_type, identity)
+            detected_by_path.setdefault(rel, set()).add(key)
+            item = entity_agg.setdefault(
+                key,
+                {
                     "entity_type": ent.entity_type,
                     "value": ent.value,
                     "suggested_mask": ent.suggested_mask,
                     "country": ent.country,
-                    "count": 1,
-                    "files": {file_rel},
-                }
-            else:
-                item["count"] += 1
-                item["files"].add(file_rel)
+                    "review_only": ent.review_only,
+                    "variants": [],
+                    "count": 0,
+                    "files": set(),
+                    "locations": [],
+                },
+            )
+            item["count"] += ent.count
+            item["files"].add(rel)
+            item["review_only"] &= ent.review_only
+            if ent.value not in item["variants"]:
+                item["variants"].append(ent.value)
+            location = {"path": rel, "source": source, "page": page}
+            if len(item["locations"]) < 8 and location not in item["locations"]:
+                item["locations"].append(location)
+
+    def _record_excel(path: Path, rel: str) -> None:
+        profiles, chunks = profile_workbook(
+            path,
+            rel,
+            enabled_types=set(config.options.auto_detect_types),
+            whitelist=config.options.whitelist,
+        )
+        table_columns.extend(cp.to_dict() for cp in profiles)
+        for chunk in chunks:
+            _record_entities(chunk, rel, source="excel")
 
     # 1. Scan directory names
     for idx, d_path in enumerate(dirs, start=1):
@@ -319,15 +407,15 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
             d_path.name, is_dir=True, engine=engine, config=config, counter=idx
         )
         if detector is not None and config.options.rename_dirs:
-            _record_entities(d_path.name, rel)
-            rare_corpus.append((d_path.name, rel, True))
-        if new_name != d_path.name:
+            _record_entities(d_path.name, rel, source="name")
+        if new_name != d_path.name or rel in detected_by_path:
             dir_previews.append(
                 {
                     "path": rel,
                     "original_name": d_path.name,
                     "proposed_name": new_name,
                     "hits": name_hits,
+                    "auto_entity_count": len(detected_by_path.get(rel, ())),
                 }
             )
             merge_counts(total_rule_hits, name_hits)
@@ -343,19 +431,36 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
             f_path.name, is_dir=False, engine=engine, config=config, counter=idx
         )
         if detector is not None and config.options.rename_files:
-            _record_entities(f_path.stem, rel)
-            rare_corpus.append((f_path.stem, rel, True))
+            _record_entities(f_path.stem, rel, source="name")
 
         content_hits: dict[str, int] = {}
         file_warnings: list[dict[str, Any]] = []
         ext = f_path.suffix.lower()
         supported = ext in SUPPORTED_EXTENSIONS
 
+        if not supported and config.options.replace_content:
+            file_warnings.append(
+                {
+                    "code": "unsupported_file_unscanned",
+                    "message": "当前格式不支持正文识别，文件内容将原样复制",
+                }
+            )
+
         if supported and config.options.replace_content:
             try:
-                handler_res = process_document(
-                    f_path, engine, config.options, dry_run=True
-                )
+                if ext == ".pdf":
+                    handler_res = process_pdf(
+                        f_path,
+                        engine,
+                        config.options,
+                        dry_run=True,
+                        on_text=(lambda text, page, source: _record_entities(text, rel, page, source))
+                        if detector is not None
+                        else None,
+                        on_page=None if quiet else pdf_progress("scan", rel, processed, total_items),
+                    )
+                else:
+                    handler_res = process_document(f_path, engine, config.options, dry_run=True)
                 if handler_res is not None:
                     content_hits = handler_res.hits
                     file_warnings = handler_res.warnings
@@ -367,106 +472,43 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
                 }
                 file_warnings.append(warn)
 
-        # Auto-detect privacy: fast column profiling for Excel; deduplicated entities for docs & images
-        if detector is not None and config.options.replace_content:
-            if ext in {".xlsx", ".xlsm"}:
-                try:
-                    col_profiles, free_chunks = profile_workbook(
-                        f_path,
-                        rel,
-                        enabled_types=set(config.options.auto_detect_types),
-                        whitelist=config.options.whitelist,
-                    )
-                    for cp in col_profiles:
-                        table_columns.append(cp.to_dict())
-                    for chunk in free_chunks:
-                        rare_corpus.append((chunk, rel, True))
-                        for ent in detector.extract(chunk):
-                            key = (ent.entity_type, ent.value)
-                            item = entity_agg.get(key)
-                            if item is None:
-                                entity_agg[key] = {
-                                    "entity_type": ent.entity_type,
-                                    "value": ent.value,
-                                    "suggested_mask": ent.suggested_mask,
-                                    "country": ent.country,
-                                    "count": 1,
-                                    "files": {rel},
-                                }
-                            else:
-                                item["count"] += 1
-                                item["files"].add(rel)
-                except Exception:
-                    pass
-            elif ext in LEGACY_OFFICE_EXTENSIONS:
-                # Non-destructive scan: convert a temporary copy so source_dir is never touched,
-                # allowing auto-extracted terms & table columns to appear in Preview for .xls/.doc/.ppt.
-                try:
+        # PDFs are inspected in the same pass as preview, including the image layer.
+        previous_cols = len(table_columns)
+        if detector is not None and config.options.replace_content and supported and ext != ".pdf":
+
+            def inspect(path: Path) -> None:
+                if path.suffix.lower() in {".xlsx", ".xlsm"}:
+                    _record_excel(path, rel)
+                else:
+                    chunks, extract_warnings = _extract_document_text_for_auto_detect(path)
+                    known = {w.get("code") for w in file_warnings}
+                    file_warnings.extend(w for w in extract_warnings if w.get("code") not in known)
+                    for chunk in chunks:
+                        _record_entities(chunk, rel, source="ocr" if ext in IMAGE_EXTENSIONS else "text")
+
+            try:
+                if ext in LEGACY_OFFICE_EXTENSIONS:
                     with tempfile.TemporaryDirectory(prefix="fc_scan_legacy_") as tmp_dir:
                         tmp_copy = Path(tmp_dir) / f_path.name
                         shutil.copy2(f_path, tmp_copy)
-                        converted_path, _backend = convert_legacy_office_file(tmp_copy)
+                        converted_path, _ = convert_legacy_office_file(tmp_copy)
                         if converted_path is not None:
-                            conv_ext = converted_path.suffix.lower()
-                            legacy_chunks: list[str] = []
-                            legacy_high_signal = False
-                            if conv_ext in {".xlsx", ".xlsm"}:
-                                col_profiles, free_chunks = profile_workbook(
-                                    converted_path,
-                                    rel,
-                                    enabled_types=set(config.options.auto_detect_types),
-                                    whitelist=config.options.whitelist,
-                                )
-                                for cp in col_profiles:
-                                    table_columns.append(cp.to_dict())
-                                legacy_chunks.extend(free_chunks)
-                                legacy_high_signal = True
-                            else:
-                                legacy_chunks, _ = _extract_document_text_for_auto_detect(
-                                    converted_path
-                                )
-                            for chunk in legacy_chunks:
-                                rare_corpus.append((chunk, rel, legacy_high_signal))
-                                for ent in detector.extract(chunk):
-                                    key = (ent.entity_type, ent.value)
-                                    item = entity_agg.get(key)
-                                    if item is None:
-                                        entity_agg[key] = {
-                                            "entity_type": ent.entity_type,
-                                            "value": ent.value,
-                                            "suggested_mask": ent.suggested_mask,
-                                            "country": ent.country,
-                                            "count": 1,
-                                            "files": {rel},
-                                        }
-                                    else:
-                                        item["count"] += 1
-                                        item["files"].add(rel)
-                except Exception:
-                    pass
-            elif ext in SUPPORTED_EXTENSIONS:
-                chunks, extract_warns = _extract_document_text_for_auto_detect(f_path)
-                existing_codes = {w.get("code") for w in file_warnings}
-                for ew in extract_warns:
-                    if ew.get("code") not in existing_codes:
-                        file_warnings.append(ew)
-                for chunk in chunks:
-                    rare_corpus.append((chunk, rel, False))
-                    for ent in detector.extract(chunk):
-                        key = (ent.entity_type, ent.value)
-                        item = entity_agg.get(key)
-                        if item is None:
-                            entity_agg[key] = {
-                                "entity_type": ent.entity_type,
-                                "value": ent.value,
-                                "suggested_mask": ent.suggested_mask,
-                                "country": ent.country,
-                                "count": 1,
-                                "files": {rel},
-                            }
-                        else:
-                            item["count"] += 1
-                            item["files"].add(rel)
+                            inspect(converted_path)
+                        elif not any(
+                            w["code"] == "legacy_office_converter_missing" for w in file_warnings
+                        ):
+                            file_warnings.append(
+                                {
+                                    "code": "detection_incomplete",
+                                    "message": "旧版文件转换失败，未能识别正文",
+                                }
+                            )
+                else:
+                    inspect(f_path)
+            except Exception:
+                file_warnings.append(
+                    {"code": "detection_incomplete", "message": "自动识别未完成，请手动核对文件"}
+                )
 
         for w in file_warnings:
             w_with_path = {"path": rel, **w}
@@ -482,7 +524,9 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
         merge_counts(total_rule_hits, name_hits)
         merge_counts(total_rule_hits, content_hits)
 
-        if new_name != f_path.name or content_hits or file_warnings:
+        auto_count = len(detected_by_path.get(rel, ()))
+        col_count = len(table_columns) - previous_cols
+        if new_name != f_path.name or content_hits or file_warnings or auto_count or col_count:
             file_previews.append(
                 {
                     "path": rel,
@@ -491,6 +535,8 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
                     "name_changed": new_name != f_path.name,
                     "name_hits": name_hits,
                     "content_hits": content_hits,
+                    "auto_entity_count": auto_count,
+                    "column_count": col_count,
                     "content_hit_count": sum(content_hits.values()),
                     "supported_document": supported,
                     "warnings": file_warnings,
@@ -509,6 +555,9 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
             "country": item["country"],
             "count": item["count"],
             "file_count": len(item["files"]),
+            "review_only": item["review_only"],
+            "locations": item["locations"],
+            **({"variants": item["variants"]} if len(item["variants"]) > 1 else {}),
         }
         for item in sorted(
             entity_agg.values(),
@@ -516,11 +565,7 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
         )
     ]
 
-    if (
-        detector is not None
-        and "other" in config.options.auto_detect_types
-        and rare_corpus
-    ):
+    if detector is not None and "other" in config.options.auto_detect_types and rare_corpus:
         existing_vals = {item["value"] for item in detected_entities}
         rare_cands = extract_rare_term_candidates(
             rare_corpus,
@@ -530,12 +575,13 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
         detected_entities.extend(rare_cands)
 
     return {
-        "source_dir": str(source_dir),
+        "source_dir": str(source),
+        "source_revision": revision,
         "output_dir": str(config.output_dir),
         "summary": {
             "total_dirs_scanned": len(dirs),
             "total_files_scanned": len(files),
-            "dirs_to_rename": len(dir_previews),
+            "dirs_to_rename": sum(d["original_name"] != d["proposed_name"] for d in dir_previews),
             "files_with_hits": len(file_previews),
             "total_warnings": len(warnings_summary),
             "hits_by_rule": total_rule_hits,

@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from datetime import date
 from typing import Any, Iterable
 
+from engine.contacts import chinese_names, chinese_phone_spans, contact_key, overlaps_phone
+
 ALL_ENTITY_TYPES: tuple[str, ...] = (
     "id_number",
     "phone",
@@ -34,6 +36,8 @@ class DetectedEntity:
     value: str
     suggested_mask: str
     country: str = "global"
+    review_only: bool = False
+    count: int = 1
 
 
 # ---------------------------------------------------------------------------
@@ -179,6 +183,7 @@ def format_partial_mask(value: str, entity_type: str) -> str:
         return s
 
     if entity_type == "person":
+        s = re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", s)
         if len(s) <= 1:
             return "*"
         if len(s) == 2:
@@ -190,11 +195,15 @@ def format_partial_mask(value: str, entity_type: str) -> str:
         return s[0] + "*" * (len(s) - 2) + s[-1]
 
     if entity_type == "phone":
-        digits = re.sub(r"\D", "", s)
+        if re.search("[OoIl]", s):
+            return "****"
+        digits = re.sub(r"\D", "", contact_key(s))
         if len(digits) == 11 and digits.startswith("1"):
             return f"{digits[:3]}****{digits[-4:]}"
+        if len(digits) >= 10:
+            return f"{digits[:3]}****{digits[-3:]}"
         if len(digits) >= 7:
-            return f"{s[:3]}****{s[-4:]}"
+            return f"{digits[:2]}****{digits[-2:]}"
         return "***"
 
     if entity_type == "id_number":
@@ -243,9 +252,8 @@ def format_partial_mask(value: str, entity_type: str) -> str:
 # Compiled Patterns (6 Countries + Universal)
 # ---------------------------------------------------------------------------
 
-_RE_EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_RE_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![a-zA-Z0-9])")
 _RE_CN_ID = re.compile(r"(?<!\d)[1-8]\d{16}[\dXx](?!\d)")
-_RE_CN_PHONE = re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")
 _RE_JP_PHONE = re.compile(r"(?<!\d)(?:\+?81[-\s]?)?0[789]0[-\s]?\d{4}[-\s]?\d{4}(?!\d)")
 _RE_KR_PHONE = re.compile(r"(?<!\d)(?:\+?82[-\s]?)?010[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)")
 _RE_FR_PHONE = re.compile(r"(?<!\d)(?:\+33[-\s]?|0)[67](?:[-\s.]?\d{2}){4}(?!\d)")
@@ -262,6 +270,14 @@ _RE_IBAN = re.compile(r"\b[A-Z]{2}\d{2}(?:\s?[A-Z0-9]{4}){3,7}(?:\s?[A-Z0-9]{1,4
 _RE_CN_ORG = re.compile(
     r"[\u4e00-\u9fa5]{2,18}(?:有限责任公司|股份有限公司|科技有限公司|集团有限公司|有限公司|研究院|医院|律师事务所|会计师事务所|银行|学校|大学|管理局|委员会)"
 )
+_GENERIC_ORGS = frozenset({
+    "汇款银行", "转账银行", "受理银行", "国有银行", "本地银行", "本地学校", "本地医院",
+    "当地银行", "当地医院", "当地学校", "其他学校", "其他银行", "其他医院", "质量管理局",
+    "开户银行", "收款银行", "付款银行", "代理银行", "合作银行", "网上银行", "手机银行", "商业银行",
+    "综合管理局", "应急管理局", "业务管理局", "教育委员会", "人民医院", "综合医院", "指定医院", "定点医院", "公立医院", "普通学校", "高等学校", "毕业学校",
+    "所在学校", "职业学校", "高等院校", "有限责任公司", "股份有限公司", "集团有限公司", "科技有限公司",
+    "评标委员会", "评审委员会", "管理委员会", "业主委员会", "专家委员会", "工作委员会", "居民委员会",
+})
 _RE_JP_ORG = re.compile(
     r"(?:株式会社[\u3040-\u30ff\u4e00-\u9fa5A-Za-z0-9]{2,16}|[\u3040-\u30ff\u4e00-\u9fa5A-Za-z0-9]{2,16}(?:株式会社|有限会社|合同会社))"
 )
@@ -273,9 +289,6 @@ _RE_WESTERN_ORG = re.compile(
 )
 
 # Layer 2: Multi-language Labeled Person Names
-_RE_CN_LABELED_NAME = re.compile(
-    r"(?:姓名|联系人|负责人|法人|经办人|签字|签署人|客户代表|汇报人)\s*[：:]\s*([\u4e00-\u9fa5]{2,4})"
-)
 _RE_JP_LABELED_NAME = re.compile(
     r"(?:氏名|担当者|代表者)\s*[：:]\s*([\u4e00-\u9fa5\u3040-\u30ff]{2,8})"
 )
@@ -291,7 +304,7 @@ _RE_CN_ADDRESS = re.compile(
     r"[\u4e00-\u9fa5]{2,6}(?:省|市|自治区)[\u4e00-\u9fa50-9\-]{2,24}(?:区|县|路|街|道|巷|号|栋|室)"
 )
 _RE_JP_POSTAL_ADDR = re.compile(
-    r"〒?\d{3}-\d{4}\s*[\u4e00-\u9fa5\u3040-\u30ff0-9\-－]{4,30}"
+    r"(?<!\d)〒?\d{3}-\d{4}[ \t]*[\u4e00-\u9fff\u3040-\u30ff]{2,5}[都道府県市区町村][\u4e00-\u9fff\u3040-\u30ff0-9\-－]{1,28}"
 )
 
 # Layer 2 (Opt-in): Cross-Industry Sites / Facilities / Hubs / Projects / Code Names
@@ -463,36 +476,40 @@ class PrivacyDetector:
             set(enabled_types) if enabled_types is not None else set(ALL_ENTITY_TYPES)
         )
         self.whitelist: set[str] = {
-            w.strip().lower() for w in (whitelist or []) if w and w.strip()
+            contact_key(w) for w in (whitelist or []) if w and w.strip()
         }
 
     def _is_whitelisted(self, value: str) -> bool:
-        return value.strip().lower() in self.whitelist
+        return bool(self.whitelist) and contact_key(value) in self.whitelist
 
-    def extract(self, text: str) -> list[DetectedEntity]:
+    def extract(self, text: str, *, ocr: bool = False, standalone: bool = True) -> list[DetectedEntity]:
         """Extract all validated privacy entities from a text block."""
         if not text:
             return []
 
         found: list[DetectedEntity] = []
-        seen_spans: set[tuple[str, str]] = set()
+        seen_spans: dict[tuple[str, str], DetectedEntity] = {}
 
-        def _add(etype: str, raw: str, country: str = "global") -> None:
+        def _add(etype: str, raw: str, country: str = "global", review_only: bool = False) -> None:
             val = raw.strip()
             if not val or etype not in self.enabled_types or self._is_whitelisted(val):
                 return
             key = (etype, val)
             if key in seen_spans:
+                if etype != "other":
+                    seen_spans[key].review_only &= review_only
+                    seen_spans[key].count += 1
                 return
-            seen_spans.add(key)
             found.append(
                 DetectedEntity(
                     entity_type=etype,
                     value=val,
                     suggested_mask=format_partial_mask(val, etype),
                     country=country,
+                    review_only=review_only or etype in OPT_IN_ONLY_ENTITY_TYPES,
                 )
             )
+            seen_spans[key] = found[-1]
 
         # 1. Email (universal)
         if "email" in self.enabled_types:
@@ -529,23 +546,29 @@ class PrivacyDetector:
                 if verify_iban(m.group(0)):
                     _add("bank_card", m.group(0), "EU")
 
-        # 4. Phone Numbers (6 countries)
+        # Name context is independent of whether phone masking is enabled.
+        phones = chinese_phone_spans(text, ocr=ocr) if self.enabled_types & {"person", "phone"} else []
         if "phone" in self.enabled_types:
-            for m in _RE_CN_PHONE.finditer(text):
-                _add("phone", m.group(0), "CN")
-            for m in _RE_JP_PHONE.finditer(text):
-                _add("phone", m.group(0), "JP")
-            for m in _RE_KR_PHONE.finditer(text):
-                _add("phone", m.group(0), "KR")
-            for m in _RE_FR_PHONE.finditer(text):
-                _add("phone", m.group(0), "FR")
-            for m in _RE_US_PHONE.finditer(text):
-                _add("phone", m.group(0), "US")
+            for start, end in phones:
+                raw = text[start:end]
+                _add("phone", raw, "CN", review_only=ocr and bool(re.search("[OoIl]", raw)))
+            # The same landline may also look like an overseas number. Keep the
+            # complete match (including country code and extension) just once.
+            for pattern, country in (
+                (_RE_JP_PHONE, "JP"), (_RE_KR_PHONE, "KR"),
+                (_RE_FR_PHONE, "FR"), (_RE_US_PHONE, "US"),
+            ):
+                for m in pattern.finditer(text):
+                    if not overlaps_phone(phones, m.start(), m.end()):
+                        _add("phone", m.group(), country)
 
         # 5. Organizations (Layer 2 multi-language suffixes)
         if "org" in self.enabled_types:
             for m in _RE_CN_ORG.finditer(text):
-                _add("org", m.group(0), "CN")
+                org = re.split(r"(?:所属单位|所在单位|工作单位|单位名称|公司名称|任职于|就职于|来自|我公司与|我校与|委托|本公司与)", m.group())[-1]
+                org = re.sub(r"^(?:由|与|和|在|为)", "", org)
+                if len(org) >= 4 and org not in _GENERIC_ORGS and not org.startswith(("各级", "相关", "当地", "指定", "附近", "各类", "联系")):
+                    _add("org", org, "CN")
             for m in _RE_JP_ORG.finditer(text):
                 _add("org", m.group(0), "JP")
             for m in _RE_KR_ORG.finditer(text):
@@ -555,14 +578,18 @@ class PrivacyDetector:
 
         # 6. Labeled Person Names (Layer 2 context anchors)
         if "person" in self.enabled_types:
-            for m in _RE_CN_LABELED_NAME.finditer(text):
-                _add("person", m.group(1), "CN")
+            for name, review_only in chinese_names(text, phones, standalone=standalone):
+                if contact_key(name) not in _COMMON_CN_WORDS:
+                    _add("person", name, "CN", review_only=review_only)
             for m in _RE_JP_LABELED_NAME.finditer(text):
                 _add("person", m.group(1), "JP")
             for m in _RE_KR_LABELED_NAME.finditer(text):
                 _add("person", m.group(1), "KR")
             for m in _RE_WESTERN_LABELED_NAME.finditer(text):
-                _add("person", m.group(1), "global")
+                if re.search(r"(?:product|project|company|file|item|user|sheet|site|table) *$", text[max(0, m.start() - 24):m.start()], re.I):
+                    continue
+                if not all(w.lower() in _COMMON_LATIN_WORDS for w in m.group(1).split()):
+                    _add("person", m.group(1), "global")
 
         # 7. Addresses (Layer 2 patterns)
         if "address" in self.enabled_types:
@@ -582,6 +609,10 @@ class PrivacyDetector:
                 if (
                     full_cand in _CN_OTHER_STOPWORDS
                     or stem in _CN_OTHER_STOPWORDS
+                    or (stem in _COMMON_CN_WORDS and stem not in _CN_OTHER_GENERIC_STEMS)
+                    or (len(stem) == 1 and not stem.isascii())
+                    or stem.endswith(("情况", "变化", "说明", "统计", "日常", "指标"))
+                    or (suffix == "工程" and text[m.end():].startswith("师"))
                     or full_cand.startswith(_CN_OTHER_GENERIC_PREFIXES)
                 ):
                     continue
@@ -636,7 +667,9 @@ class PrivacyDetector:
                 m_stem = _RE_CN_LEADING_FUNC.sub("", m.group(1)).strip()
                 if (
                     _RE_CN_PURE_STEM.match(m_stem)
-                    and m_stem not in _CN_METRIC_GENERIC_STEMS
+                    and m_stem not in _COMMON_CN_WORDS
+                    and not _RE_CN_HAS_KNOWN_SUFFIX.search(m_stem)
+                    and not m_stem.endswith(("情况", "变化", "统计", "说明"))
                     and m_stem not in _CN_OTHER_STOPWORDS
                     and m_stem not in _CN_OTHER_GENERIC_STEMS
                     and not m_stem.startswith(_CN_OTHER_GENERIC_PREFIXES)
@@ -648,7 +681,7 @@ class PrivacyDetector:
                     _add("other", en_m, "EN")
             for m in _RE_JP_OTHER_METRIC.finditer(text):
                 jp_m = m.group(1).strip()
-                if jp_m and jp_m not in _JP_METRIC_GENERIC_STEMS and jp_m not in _CN_METRIC_GENERIC_STEMS:
+                if jp_m and jp_m not in _JP_METRIC_GENERIC_STEMS and jp_m not in _COMMON_CN_WORDS and not _RE_CN_HAS_KNOWN_SUFFIX.search(jp_m) and not jp_m.endswith(("情况", "变化", "统计", "说明")):
                     _add("other", jp_m, "JP")
             for m in _RE_KR_OTHER_METRIC.finditer(text):
                 kr_m = m.group(1).strip()
@@ -667,6 +700,13 @@ _RE_TOKEN_SPLIT = re.compile(
 )
 _RE_CN_RARE_CAND = re.compile(r"^[\u4e00-\u9fa5]{2,4}$")
 _RE_CN_HAS_KNOWN_SUFFIX = re.compile(rf"(?:{_CN_METRIC_SUFFIXES}|{_CN_OTHER_SUFFIXES})$")
+_SPLIT_METRIC = re.compile(rf"{_CN_METRIC_SUFFIXES}(?:[（(].{{1,12}}[)）])?")
+
+
+def is_split_metric(upper: str, lower: str) -> bool:
+    return bool(_RE_CN_PURE_STEM.fullmatch(upper.strip()) and _SPLIT_METRIC.fullmatch(lower.strip()))
+
+
 _RE_EN_TITLE_CAND = re.compile(r"^(?:[A-Z][a-z]{2,16}|[A-Z][a-z]+[A-Z][A-Za-z0-9]+)$")
 _RE_CODE_CAND = re.compile(r"^(?:[A-Z]{2,5}[-_]?\d{1,4}|[A-Za-z]\d{1,3})$")
 _RE_JP_KATA_CAND = re.compile(r"^[\u30a0-\u30ffー]{3,10}$")
@@ -698,6 +738,7 @@ _COMMON_CN_WORDS: frozenset[str] = (
         "决算", "收入", "支出", "盈利", "亏损", "资产", "负债", "权益", "现金", "银行",
         "客户", "用户", "员工", "人员", "团队", "领导", "经理", "主管", "专员", "助理",
         "联系人", "负责人", "经办人", "审核人", "审批人", "制表人", "填报人", "汇报人",
+        "水文", "水利", "水情", "流速", "水源", "水工", "水平", "水电", "用水", "防汛",
         "雨量", "降雨", "降水", "水位", "流量", "库容", "泄流", "径流", "蒸发", "泥沙",
         "水质", "水温", "气温", "温度", "湿度", "气压", "风速", "风向", "压力", "浓度",
         "电压", "电流", "功率", "频率", "电量", "能耗", "负荷", "产量", "销量", "库存",
@@ -758,107 +799,57 @@ _COMMON_JP_KATA: frozenset[str] = frozenset({
 })
 
 
+_CODENAME_CONTEXT = re.compile(
+    r"(?:项目代号|内部代号|代号|代称|别名|代碼|代號|code[ -]?name|コードネーム)[ \t:：=为]*"
+    r"([^。\n；;，,]{1,60})", re.I,
+)
+
+
 def extract_rare_term_candidates(
     corpus_items: list[tuple[str, str, bool]],
     existing_values: set[str],
     whitelist: Iterable[str] | None = None,
     max_candidates: int = 40,
 ) -> list[dict[str, Any]]:
-    """Statistical offline extractor for unlabeled rare/high-frequency proper-noun candidates.
-
-    Args:
-        corpus_items: list of (text, file_rel, is_high_signal_slot) where
-            is_high_signal_slot is True for filenames, sheet names, and Excel headers.
-        existing_values: values already extracted by Layers 1 & 2 (avoid duplicates/substrings).
-        whitelist: user-configured whitelist terms to ignore.
-        max_candidates: cap on returned candidates to keep the UI review list concise.
-
-    Returns:
-        List of entity dicts with entity_type='other' (opt-in only, unchecked by default).
-    """
-    wl_lower = {w.strip().lower() for w in (whitelist or []) if w and w.strip()}
-    existing_lower = {v.strip().lower() for v in existing_values if v and v.strip()}
-
-    # token -> {count, files: set, high_signal: bool, country: str}
+    """Only take explicit aliases or distinctive codes. Frequency alone is not evidence."""
+    blocked = {contact_key(v) for v in [*existing_values, *(whitelist or [])] if v}
     stats: dict[str, dict[str, Any]] = {}
-
-    def _record(tok: str, file_rel: str, high_signal: bool, country: str) -> None:
-        tl = tok.lower()
-        if tl in wl_lower or tl in existing_lower:
-            return
-        # Skip if already contained inside an existing entity OR wraps an existing extracted entity
-        if any(
-            (tl in ex and len(ex) > len(tl)) or (ex in tl and len(ex) >= 2)
-            for ex in existing_lower
-        ):
-            return
-        entry = stats.get(tok)
-        if entry is None:
-            stats[tok] = {
-                "count": 1,
-                "files": {file_rel},
-                "high_signal": high_signal,
-                "country": country,
-            }
-        else:
-            entry["count"] += 1
-            entry["files"].add(file_rel)
-            if high_signal:
-                entry["high_signal"] = True
-
-    for text, file_rel, high_signal in corpus_items:
+    for text, path, title in corpus_items:
         if not text:
             continue
-        for raw_tok in _RE_TOKEN_SPLIT.split(text):
-            tok = raw_tok.strip("_- ")
-            if not tok or len(tok) < 2:
+        # Restrict ordinary words to named fields, including a second alias e.g. 青龙 与 Hydra.
+        aliases: set[str] = set()
+        for match in _CODENAME_CONTEXT.finditer(text):
+            aliases.update(re.split(r"\s*(?:、|与|和|/|及)\s*", match[1].strip())[:3])
+        for raw in _RE_TOKEN_SPLIT.split(text):
+            tok = raw.strip("_- ")
+            if len(tok) < 2 or tok.upper() in _COMMON_ABBREVS or contact_key(tok) in blocked:
                 continue
-
-            # 1. Pure Chinese 2-4 char standalone token (not common/function word or metric/facility compound)
-            if _RE_CN_RARE_CAND.match(tok):
-                if (
-                    tok not in _COMMON_CN_WORDS
-                    and tok[0] not in _CN_FUNC_EDGE_CHARS
-                    and tok[-1] not in _CN_FUNC_EDGE_CHARS
-                    and not tok.startswith(_CN_OTHER_GENERIC_PREFIXES)
-                    and not _RE_CN_HAS_KNOWN_SUFFIX.search(tok)
-                ):
-                    _record(tok, file_rel, high_signal, "CN")
+            code = bool(_RE_CODE_CAND.fullmatch(tok) and re.match(r"[A-Z]{2,5}[-_]", tok))
+            explicit = any(a == tok or a.startswith(tok+" ") for a in aliases)
+            if not (code or explicit or tok in stats):
                 continue
-
-            # 2. Alphanumeric codename (e.g. 'BHT-01', 'Zeta9')
-            if _RE_CODE_CAND.match(tok):
-                if tok.upper() not in _COMMON_ABBREVS and not re.match(r"^Sheet\d+$", tok, re.I):
-                    _record(tok, file_rel, high_signal, "global")
+            country = "global"
+            if _RE_CN_RARE_CAND.fullmatch(tok):
+                if (tok in _COMMON_CN_WORDS or tok[0] in _CN_FUNC_EDGE_CHARS
+                        or tok[-1] in _CN_FUNC_EDGE_CHARS or tok.startswith(_CN_OTHER_GENERIC_PREFIXES)
+                        or _RE_CN_HAS_KNOWN_SUFFIX.search(tok)):
+                    continue
+                country = "CN"
+            elif _RE_JP_KATA_CAND.fullmatch(tok) and tok not in _COMMON_JP_KATA:
+                country = "JP"
+            elif not (code or _RE_EN_TITLE_CAND.fullmatch(tok) and tok.lower() not in _COMMON_LATIN_WORDS):
                 continue
+            info = stats.setdefault(tok, {"count": 0, "files": set(), "explicit": False, "country": country})
+            info["count"] += 1
+            info["files"].add(path)
+            info["explicit"] |= explicit or title and code
 
-            # 3. Title-cased / CamelCase Latin word (e.g. 'Hydra', 'ProjectX', 'Orion')
-            if _RE_EN_TITLE_CAND.match(tok):
-                if tok.lower() not in _COMMON_LATIN_WORDS and tok.upper() not in _COMMON_ABBREVS:
-                    _record(tok, file_rel, high_signal, "global")
-                continue
-
-            # 4. Japanese Katakana proper noun (e.g. 'ハイドラ', 'オリオン')
-            if _RE_JP_KATA_CAND.match(tok):
-                if tok not in _COMMON_JP_KATA:
-                    _record(tok, file_rel, high_signal, "JP")
-
-    # Keep terms that appear >= 2 times across the folder, OR >= 1 time in a high-signal slot
-    # (filename / sheet name / Excel header).
-    qualified: list[dict[str, Any]] = []
-    for tok, info in stats.items():
-        if info["count"] >= 2 or info["high_signal"]:
-            qualified.append(
-                {
-                    "entity_type": "other",
-                    "value": tok,
-                    "suggested_mask": format_partial_mask(tok, "other"),
-                    "country": info["country"],
-                    "count": info["count"],
-                    "file_count": len(info["files"]),
-                }
-            )
-
-    qualified.sort(key=lambda x: (-x["file_count"], -x["count"], x["value"]))
-    return qualified[:max_candidates]
-
+    candidates = [
+        {"entity_type": "other", "value": tok, "suggested_mask": format_partial_mask(tok, "other"),
+         "country": item["country"], "count": item["count"], "file_count": len(item["files"]),
+         "review_only": True, "locations": [{"path": path} for path in sorted(item["files"])[:5]]}
+        for tok, item in stats.items() if item["explicit"] or item["count"] >= 2
+    ]
+    candidates.sort(key=lambda x: (-x["file_count"], -x["count"], x["value"]))
+    return candidates[:max_candidates]

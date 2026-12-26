@@ -23,9 +23,11 @@ from typing import Any
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
+from engine.contacts import chinese_phone_spans, contact_key, looks_like_name
 from engine.privacy_detector import (
     PrivacyDetector,
     format_partial_mask,
+    is_split_metric,
     verify_cn_id,
     verify_es_dni_nie,
     verify_fr_nir,
@@ -96,10 +98,51 @@ HEADER_SYNONYMS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Common top Chinese surnames for headerless Chinese name-column detection
-_CN_SURNAMES = set(
-    "王李张刘陈杨黄赵吴周徐孙马朱胡郭何高林罗郑梁谢宋唐许韩冯邓曹彭曾肖田董袁潘于蒋蔡余杜叶程苏魏吕丁任沈姚卢姜崔钟谭陆汪范金石廖贾夏韦付方白邹孟熊秦邱江尹薛闫段雷侯龙史陶黎贺顾毛郝龚邵万钱严覃武戴莫孔向汤"
+# Match full field names, not substrings (e.g. "employee ID", "计量单位", "filename").
+_HEADERS = {word: kind for kind, words in HEADER_SYNONYMS.items() for word in words}
+_HEADERS.update(
+    {
+        "法定代表人": "person",
+        "部门负责人": "person",
+        "项目经理": "person",
+        "手机号码": "phone",
+        "电话号码": "phone",
+        "办公电话": "phone",
+        "固定电话": "phone",
+        "收件人": "person",
+        "签字人": "person",
+        "户名": "person",
+        "经办人": "person",
+        "联系人电话": "phone",
+        "联系人手机": "phone",
+        "紧急联系方式": "phone",
+        "phone number": "phone",
+        "mobile number": "phone",
+        "contact number": "phone",
+        "e-mail address": "email",
+        "email address": "email",
+        "employee name": "person",
+        "company name": "org",
+        "contact name": "person",
+        "mailing address": "address",
+    }
 )
+_PERSON_FIELD = re.compile(
+    r"(?:员工|职工|客户|法人|用户|真实|经办人|负责人|联系人|申请人|监护人|收件人|持卡人|学生|人员|代表)?姓名"
+    r"|(?:紧急|项目|业务|主要)?联系人|(?:项目|技术|主要|单位|部门|相关)?负责人"
+)
+_PHONE_FIELD = re.compile(
+    r"(?:办公|联系|紧急联系|移动|固定|住宅|工作|本人|客户|联系人|紧急联系人|个人)?(?:手机|电话|座机)(?:号码?)?"
+)
+_ORG_FIELD = re.compile(
+    r"(?:工作|所属|所在|建设|施工|服务|投标|收款|付款|用人|客户)?(?:公司|单位|企业|机构)(?:名称|全称|简称)?"
+)
+_EMAIL_FIELD = re.compile(r"(?:联系|电子|常用|工作|个人|办公|公司)?(?:邮箱|邮件)(?:地址)?")
+_ADDRESS_FIELD = re.compile(r"(?:家庭|联系|工作|注册|现居|公司|住宅|通讯|通信|邮寄|详细|收货|居住)?地址")
+_NON_NAME_FIELD = re.compile(
+    r"(?:项目|设备|指标|站点|文件|商品|产品|岗位|项目代号|工程|地区|类别|科目|部门|品名|型号|计量|数量|编号|编码|工号|说明|备注|摘要|地点|状态|代码|序号|职务|岗位|文件名|名称|类型|分类|规格|品种|员工号|设备名称|name of|file ?name|product name|item name|employee id|user ?name)"
+)
+
 
 _CODE_PREFIX: dict[str, str] = {
     "person": "Person_",
@@ -147,13 +190,20 @@ class ColumnProfile:
 
 
 def _match_header_type(header_text: str) -> str | None:
-    cleaned = header_text.strip().lower()
-    if not cleaned:
-        return None
-    for etype, keywords in HEADER_SYNONYMS.items():
-        for kw in keywords:
-            if kw in cleaned:
-                return etype
+    cleaned = re.sub(r"[\s:：*]+$", "", header_text.strip().lower())
+    cleaned = re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", cleaned)
+    cleaned = re.sub(r"\s*[(（](?:必填|选填|可选|required|optional)[)）]$", "", cleaned)
+    if cleaned in _HEADERS:
+        return _HEADERS[cleaned]
+    for kind, pattern in (
+        ("person", _PERSON_FIELD),
+        ("phone", _PHONE_FIELD),
+        ("email", _EMAIL_FIELD),
+        ("org", _ORG_FIELD),
+        ("address", _ADDRESS_FIELD),
+    ):
+        if pattern.fullmatch(cleaned):
+            return kind
     return None
 
 
@@ -185,17 +235,18 @@ def _infer_column_type_by_sampling(samples: list[str]) -> str | None:
     if email_hits / n >= 0.6:
         return "email"
 
-    phone_re = re.compile(r"^(?:\+?\d{1,3}[-\s]?)?(?:1[3-9]\d{9}|0[789]0[-\s]?\d{4}[-\s]?\d{4}|010[-\s]?\d{3,4}[-\s]?\d{4}|\d{3}[-\s.]\d{3}[-\s.]\d{4})$")
-    phone_hits = sum(1 for v in samples if phone_re.match(v))
-    if phone_hits / n >= 0.6:
+    phone_re = re.compile(
+        r"^(?:\+?\d{1,3}[-\s]?)?(?:0[789]0[-\s]?\d{4}[-\s]?\d{4}|010[-\s]?\d{3,4}[-\s]?\d{4}|\d{3}[-\s.]\d{3}[-\s.]\d{4})$"
+    )
+    phone_hits = sum(
+        1 for v in samples if phone_re.fullmatch(v) or (0, len(v)) in chinese_phone_spans(v)
+    )
+    if phone_hits / n >= 0.8:
         return "phone"
 
-    # Short Chinese names heuristic (2-4 CJK chars starting with common Chinese surname)
-    cn_name_re = re.compile(r"^[\u4e00-\u9fa5]{2,4}$")
-    cn_name_hits = sum(
-        1 for v in samples if cn_name_re.match(v) and v[0] in _CN_SURNAMES
-    )
-    if cn_name_hits / n >= 0.65:
+    # One recurring ordinary noun cannot establish an unlabeled column of names.
+    names = [v for v in samples if looks_like_name(v)]
+    if len(names) / n >= 0.9 and len(set(names)) >= 3 and len({v[0] for v in names}) >= 2:
         return "person"
 
     return None
@@ -204,7 +255,7 @@ def _infer_column_type_by_sampling(samples: list[str]) -> str | None:
 def _is_whitelisted_cell(val: str, whitelist_lower: set[str]) -> bool:
     if not whitelist_lower:
         return False
-    return val.strip().lower() in whitelist_lower
+    return contact_key(val) in whitelist_lower
 
 
 def _is_row_empty(row: tuple[Any, ...]) -> bool:
@@ -234,34 +285,12 @@ def _flush_subtable_block(
     whitelist: list[str] | None,
     profiles: list[ColumnProfile],
     free_text_chunks: list[str],
+    profiled_columns: set[int],
 ) -> None:
     if not top_rows:
         return
 
-    # 1. Feed all non-empty string cells from this sub-table's top 5 rows into free_text_chunks
-    for _r_idx, r in top_rows:
-        for cell_val in r:
-            if isinstance(cell_val, str) and cell_val.strip():
-                free_text_chunks.append(cell_val.strip())
-
-    # Combine vertically adjacent short header cells (e.g. Row 2='白鹤滩', Row 3='雨量(mm)')
-    for i in range(min(3, len(top_rows) - 1)):
-        upper = top_rows[i][1]
-        lower = top_rows[i + 1][1]
-        for c_idx in range(min(len(upper), len(lower))):
-            u_val = upper[c_idx]
-            l_val = lower[c_idx]
-            if (
-                isinstance(u_val, str)
-                and isinstance(l_val, str)
-                and u_val.strip()
-                and l_val.strip()
-                and len(u_val.strip()) <= 12
-                and len(l_val.strip()) <= 12
-            ):
-                free_text_chunks.append(f"{u_val.strip()}{l_val.strip()}")
-
-    # 2. Pick the real header row within the first 4 rows of this sub-table
+    # Pick the real header row within the first 4 rows of this sub-table
     header_abs_idx, header_row = top_rows[0]
     first_non_empty = [v for v in top_rows[0][1] if v is not None and str(v).strip()]
     for r_idx, r in top_rows[:4]:
@@ -277,7 +306,7 @@ def _flush_subtable_block(
     data_row_start = header_abs_idx + 1
     data_row_end = max(data_row_start, block_end_row)
 
-    # 3. Collect per-column samples strictly from rows >= data_row_start
+    # Collect per-column samples strictly from rows >= data_row_start
     col_samples: dict[int, list[str]] = {}
     for r_idx, r in col_samples_by_row:
         if r_idx < data_row_start:
@@ -298,22 +327,15 @@ def _flush_subtable_block(
         max(col_samples.keys(), default=0),
     )
     headers_norm = [
-        str(header_row[i]).strip()
-        if (i < len(header_row) and header_row[i] is not None)
-        else ""
+        str(header_row[i]).strip() if (i < len(header_row) and header_row[i] is not None) else ""
         for i in range(max_cols)
     ]
-    schema_sig = hashlib.sha1(
-        "|".join(h.lower() for h in headers_norm).encode("utf-8")
-    ).hexdigest()[:12]
+    schema_sig = hashlib.sha1("|".join(h.lower() for h in headers_norm).encode("utf-8")).hexdigest()[:12]
 
     estimated_data_rows = max(0, row_count - (header_abs_idx - top_rows[0][0] + 1))
 
     for col_idx, header_text in enumerate(headers_norm, start=1):
         samples = col_samples.get(col_idx, [])
-        if not samples:
-            continue
-
         detected_type = _match_header_type(header_text)
         source = "header"
 
@@ -321,21 +343,48 @@ def _flush_subtable_block(
             detected_type = _infer_column_type_by_sampling(samples)
             source = "sampling"
 
+        if detected_type == "org" and header_text.strip() == "单位":
+            # 单位 commonly means units of measurement, not an employer.
+            if not any(
+                re.search(r"公司|厂|局|部|集团|中心|院|银行|学校|大学|站|事务所|委员会", v)
+                for v in samples
+            ):
+                detected_type = None
+        if (
+            source == "sampling"
+            and detected_type == "person"
+            and _NON_NAME_FIELD.search(header_text.lower())
+        ):
+            detected_type = None
+
+        # Never promote the first few values of a profiled column to global
+        # replacement rules. Otherwise choosing "skip" still changes those rows.
+        for row_idx, row in top_rows:
+            if col_idx <= len(row) and row_idx <= header_abs_idx:
+                value = row[col_idx - 1]
+                if isinstance(value, str) and value.strip():
+                    free_text_chunks.append(value.strip())
         if detected_type is None:
-            seen_col_vals: set[str] = set()
-            for s in samples:
-                if s in seen_col_vals:
+            for row_idx, row in col_samples_by_row:
+                if col_idx <= len(row) and row_idx >= data_row_start:
+                    value = row[col_idx - 1]
+                    if isinstance(value, str) and value.strip() and not value.startswith("="):
+                        free_text_chunks.append(value.strip())
+            # A split metric header is structural evidence; unrelated adjacent
+            # cells must not be concatenated into a new name or number.
+            for (_, upper), (_, lower) in zip(top_rows[:3], top_rows[1:4]):
+                if col_idx > min(len(upper), len(lower)):
                     continue
-                if re.fullmatch(r"[-+]?\d+(?:[.,]\d+)?%?", s):
-                    continue
-                seen_col_vals.add(s)
-                free_text_chunks.append(s)
+                u, v = upper[col_idx - 1], lower[col_idx - 1]
+                if isinstance(u, str) and isinstance(v, str) and is_split_metric(u, v):
+                    free_text_chunks.append(u.strip() + v.strip())
             continue
 
-        if detected_type not in enabled_types:
+        profiled_columns.add(col_idx)
+        if not samples or detected_type not in enabled_types:
             continue
 
-        wl_lower = {w.strip().lower() for w in (whitelist or []) if w.strip()}
+        wl_lower = {contact_key(w) for w in (whitelist or []) if w.strip()}
         preview_samples = [
             {
                 "original": s,
@@ -359,7 +408,9 @@ def _flush_subtable_block(
                 schema_signature=schema_sig,
                 row_start=data_row_start,
                 row_end=data_row_end,
-                default_strategy="partial_mask",
+                default_strategy="skip"
+                if source == "sampling" and detected_type == "person"
+                else "partial_mask",
                 samples=preview_samples,
             )
         )
@@ -378,6 +429,7 @@ def profile_workbook(
     blank rows or a new multi-column header row) so each sub-table gets its own scoped
     row_start..row_end column profiles and full entity extraction beyond row 80.
     """
+    sample_rows = max(5, sample_rows)
     profiles: list[ColumnProfile] = []
     free_text_chunks: list[str] = []
 
@@ -392,23 +444,35 @@ def profile_workbook(
             block_end_row = 0
             block_row_count = 0
 
+            profiled_columns: set[int] = set()
+            first_profile = len(profiles)
+
+            def _profile() -> None:
+                _flush_subtable_block(
+                    rel_path=rel_path,
+                    sheet_title=ws.title,
+                    top_rows=top_rows,
+                    block_end_row=block_end_row,
+                    row_count=block_row_count,
+                    col_samples_by_row=sampled_rows,
+                    enabled_types=enabled_types,
+                    whitelist=whitelist,
+                    profiles=profiles,
+                    free_text_chunks=free_text_chunks,
+                    profiled_columns=profiled_columns,
+                )
+
             def _flush() -> None:
-                nonlocal top_rows, sampled_rows, block_end_row, block_row_count
-                if top_rows:
-                    _flush_subtable_block(
-                        rel_path=rel_path,
-                        sheet_title=ws.title,
-                        top_rows=top_rows,
-                        block_end_row=block_end_row,
-                        row_count=block_row_count,
-                        col_samples_by_row=sampled_rows,
-                        enabled_types=enabled_types,
-                        whitelist=whitelist,
-                        profiles=profiles,
-                        free_text_chunks=free_text_chunks,
-                    )
-                top_rows = []
-                sampled_rows = []
+                nonlocal block_end_row, block_row_count, first_profile
+                if block_row_count <= sample_rows:
+                    _profile()
+                for profile in profiles[first_profile:]:
+                    profile.row_end = block_end_row
+                    profile.estimated_rows = block_end_row - profile.row_start + 1
+                first_profile = len(profiles)
+                profiled_columns.clear()
+                top_rows.clear()
+                sampled_rows.clear()
                 block_end_row = 0
                 block_row_count = 0
 
@@ -421,6 +485,19 @@ def profile_workbook(
                 if block_row_count >= 3 and _count_header_keyword_hits(row) >= 2:
                     _flush()
 
+                # Infer columns from a bounded window, but continue reading
+                # unstructured remarks to the end of each table.
+                if block_row_count == sample_rows:
+                    _profile()
+                if block_row_count >= sample_rows:
+                    for index, value in enumerate(row, 1):
+                        if (
+                            index not in profiled_columns
+                            and isinstance(value, str)
+                            and value.strip()
+                            and not value.startswith("=")
+                        ):
+                            free_text_chunks.append(value.strip())
                 if len(top_rows) < 5:
                     top_rows.append((row_idx, row))
                 if len(sampled_rows) < sample_rows:
@@ -479,7 +556,7 @@ def apply_workbook_column_strategies(
 
                 code_map = consistent_code_maps.setdefault(etype, {})
                 prefix = _CODE_PREFIX.get(etype, "ITEM_")
-                wl_lower = {w.strip().lower() for w in (whitelist or []) if w.strip()}
+                wl_lower = {contact_key(w) for w in (whitelist or []) if w.strip()}
 
                 for row_idx in range(r_start, r_end + 1):
                     cell = ws.cell(row=row_idx, column=col_idx)
@@ -557,8 +634,10 @@ def extract_entities_from_chunks(
                     "value": ent.value,
                     "suggested_mask": ent.suggested_mask,
                     "country": ent.country,
-                    "count": 1,
+                    "count": ent.count,
+                    "review_only": ent.review_only,
                 }
             else:
-                entry["count"] += 1
+                entry["count"] += ent.count
+                entry["review_only"] &= ent.review_only
     return agg

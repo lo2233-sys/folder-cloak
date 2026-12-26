@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { FolderOpen, FolderOutput, ShieldCheck, Upload } from "lucide-react";
 import { useSettings } from "../contexts/SettingsContext";
-import { isTauriRuntime, pickFolder } from "../lib/sidecar";
+import { isTauriRuntime, pickFolder, pickSourceFile } from "../lib/sidecar";
 
 interface DropZoneProps {
   sourceDir: string;
@@ -21,22 +21,31 @@ export function DropZone({
   onOutputChange,
   onError,
 }: DropZoneProps) {
-  const { settings, t } = useSettings();
+  const { t, locale } = useSettings();
   const [isDragging, setIsDragging] = useState(false);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | undefined;
+    let disposed = false;
 
     getCurrentWebview()
       .onDragDropEvent((event) => {
-        if (disabled) return;
+        if (disabled || disposed) return;
         if (event.payload.type === "over") {
           setIsDragging(true);
         } else if (event.payload.type === "leave") {
           setIsDragging(false);
         } else if (event.payload.type === "drop") {
           setIsDragging(false);
+          if (event.payload.paths.length > 1) {
+            onError(
+              locale === "zh-CN"
+                ? "一次请拖入一个文件或一个文件夹。批量处理请拖入文件夹。"
+                : "Drop one file or one folder. For a batch, drop its folder.",
+            );
+            return;
+          }
           const first = event.payload.paths?.[0];
           if (first) {
             onSourceChange(first);
@@ -44,20 +53,24 @@ export function DropZone({
         }
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) fn();
+        else unlisten = fn;
       })
       .catch(() => {
         // Ignore if drag-drop listener is unavailable in preview
       });
 
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
-  }, [disabled, onSourceChange]);
+  }, [disabled, locale, onSourceChange, onError]);
 
-  const handlePickSource = async () => {
+  const handlePickSource = async (file = false) => {
     try {
-      const picked = await pickFolder(t.sourcePathLabel);
+      const picked = file
+        ? await pickSourceFile(t.fileBtn)
+        : await pickFolder(t.browseBtn);
       if (picked) onSourceChange(picked);
     } catch (err) {
       onError(err instanceof Error ? err.message : String(err));
@@ -73,10 +86,8 @@ export function DropZone({
     }
   };
 
-  const suffix = settings.defaultOutputSuffix || "_masked";
-
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs dark:border-slate-800 dark:bg-slate-900">
+    <section className="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
       <div className="mb-3 flex items-center justify-between gap-2">
         <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-100">
           <FolderOpen className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
@@ -88,24 +99,28 @@ export function DropZone({
         </span>
       </div>
 
-      <div
-        onClick={() => !disabled && handlePickSource()}
-        className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border-2 border-dashed px-4 py-6 text-center transition ${
-          isDragging
-            ? "border-indigo-500 bg-indigo-50/70 dark:border-indigo-400 dark:bg-indigo-950/40"
-            : "border-slate-300 bg-slate-50/70 hover:border-indigo-400 hover:bg-indigo-50/30 dark:border-slate-700 dark:bg-slate-800/50 dark:hover:border-indigo-500 dark:hover:bg-indigo-950/20"
-        } ${disabled ? "pointer-events-none opacity-60" : ""}`}
-      >
-        <Upload className="mb-2 h-6 w-6 text-indigo-500 dark:text-indigo-400" />
-        <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
-          {t.dropHintTitle}
-        </p>
-        <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-          {t.dropHintSub}
-        </p>
-      </div>
+      {(!sourceDir || isDragging) && (
+        <button
+          type="button"
+          disabled={disabled}
+          onClick={() => handlePickSource()}
+          className={`flex w-full cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-4 py-4 text-center transition ${
+            isDragging
+              ? "border-indigo-500 bg-indigo-50/70 dark:border-indigo-400 dark:bg-indigo-950/40"
+              : "border-slate-300 bg-slate-50/70 hover:border-indigo-400 hover:bg-indigo-50/30 dark:border-slate-700 dark:bg-slate-800/50 dark:hover:border-indigo-500 dark:hover:bg-indigo-950/20"
+          } ${disabled ? "pointer-events-none opacity-60" : ""}`}
+        >
+          <Upload className="mb-2 h-6 w-6 text-indigo-500 dark:text-indigo-400" />
+          <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
+            {t.dropHintTitle}
+          </p>
+          <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+            {t.dropHintSub}
+          </p>
+        </button>
+      )}
 
-      <div className="mt-4 grid gap-3 sm:grid-cols-2">
+      <div className="mt-3 grid gap-3 sm:grid-cols-[1.2fr_1fr]">
         <div>
           <label className="mb-1 block text-xs font-medium text-slate-600 dark:text-slate-300">
             {t.sourcePathLabel}
@@ -116,13 +131,22 @@ export function DropZone({
               value={sourceDir}
               disabled={disabled}
               onChange={(e) => onSourceChange(e.target.value)}
-              placeholder="/path/to/source_folder"
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:ring-indigo-950"
+              aria-label={t.sourcePathLabel}
+              placeholder={t.sourcePathLabel}
+              className="min-w-0 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:ring-indigo-950"
             />
             <button
               type="button"
               disabled={disabled}
-              onClick={handlePickSource}
+              onClick={() => handlePickSource(true)}
+              className="shrink-0 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+            >
+              {t.fileBtn}
+            </button>
+            <button
+              type="button"
+              disabled={disabled}
+              onClick={() => handlePickSource()}
               className="shrink-0 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
             >
               {t.browseBtn}
@@ -138,13 +162,12 @@ export function DropZone({
           <div className="flex gap-2">
             <input
               type="text"
+              aria-label={t.outputPathLabel}
               value={outputDir}
               disabled={disabled}
               onChange={(e) => onOutputChange(e.target.value)}
-              placeholder={
-                sourceDir ? `${sourceDir}${suffix}` : t.outputAutoPlaceholder
-              }
-              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:ring-indigo-950"
+              placeholder={t.outputAutoPlaceholder}
+              className="min-w-0 w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-800 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:focus:ring-indigo-950"
             />
             <button
               type="button"

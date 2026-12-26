@@ -16,6 +16,7 @@ from engine.handlers import (
     convert_legacy_office_file,
     process_document,
 )
+from engine.handlers.pdf_handler import process_pdf
 from engine.handlers.legacy_converter import LEGACY_OFFICE_MAP
 from engine.privacy_detector import OPT_IN_ONLY_ENTITY_TYPES, PrivacyDetector
 from engine.protocol import (
@@ -33,6 +34,8 @@ from engine.scanner import (
     _rel_posix,
     is_cloak_map_file,
     scan_directory,
+    source_revision,
+    pdf_progress,
 )
 
 
@@ -42,8 +45,11 @@ def _sibling_map_path(output_dir: Path) -> Path:
 
 def _validate_output_dir(source_dir: Path, output_dir: Path) -> Path:
     """Strictly prevent overwriting source_dir, non-empty output_dir, or an existing sibling map file."""
-    if not source_dir.exists() or not source_dir.is_dir():
-        raise FileNotFoundError(f"Source directory does not exist: {source_dir}")
+    if source_dir.is_file():
+        if is_cloak_map_file(source_dir.name) or source_dir.is_symlink():
+            raise ValueError("请选择原始文件，不能选择还原映射表或符号链接。")
+    elif not source_dir.is_dir():
+        raise FileNotFoundError("找不到原文件或文件夹，请重新选择。")
 
     src_resolved = source_dir.resolve()
     out_resolved = output_dir.resolve()
@@ -141,21 +147,20 @@ def _auto_enrich_config_if_needed(config: TaskConfig) -> tuple[list[ReplacementR
     rules = list(config.rules)
     table_strategies = list(config.table_column_strategies)
 
-    if not config.options.auto_detect or not config.options.replace_content:
+    if not config.options.auto_detect:
         return rules, table_strategies
 
-    # If neither auto-entity rules nor table strategies were pre-supplied (e.g. direct Apply),
-    # run a quiet scan on source_dir to populate them automatically without duplicate UI warnings.
+    # Direct CLI runs use the same evidence threshold as the review screen.
     scan_data = scan_directory(config, quiet=True)
     existing_finds = {r.find for r in rules}
     for ent in scan_data.get("detected_entities", []):
-        if ent.get("entity_type") in OPT_IN_ONLY_ENTITY_TYPES:
+        if ent.get("review_only") or ent.get("entity_type") in OPT_IN_ONLY_ENTITY_TYPES:
             continue
-        val = ent.get("value", "")
         mask = ent.get("suggested_mask", "")
-        if val and val not in existing_finds:
-            rules.append(ReplacementRule(find=val, replace=mask, case_sensitive=False))
-            existing_finds.add(val)
+        for val in ent.get("variants", [ent["value"]]):
+            if val and val not in existing_finds:
+                rules.append(ReplacementRule(find=val, replace=mask, case_sensitive=False))
+                existing_finds.add(val)
 
     if not table_strategies:
         for col in scan_data.get("table_columns", []):
@@ -232,6 +237,8 @@ def _detect_preexisting_replacements(
 def apply_task(config: TaskConfig) -> dict[str, Any]:
     """Copy source_dir -> output_dir, sanitize documents, rename bottom-up, write sibling cloak_map.json."""
     map_path = _validate_output_dir(config.source_dir, config.output_dir)
+    if config.source_revision and config.source_revision != source_revision(config.source_dir):
+        raise ValueError("原文件夹在扫描后发生变化，请重新扫描并核对后再生成副本。")
 
     # Ensure auto_detect works even when apply is invoked directly without a prior scan
     effective_rules, effective_table_strategies = _auto_enrich_config_if_needed(config)
@@ -269,8 +276,12 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                 emit_warning(code="historical_map_excluded", message=warn["message"], path=rel)
         return ignored
 
-    emit_progress("copy", 0, 1, path=str(config.source_dir), message="正在复制原目录到安全输出目录")
-    shutil.copytree(config.source_dir, config.output_dir, ignore=_safe_copy_ignore)
+    emit_progress("copy", 0, 1, path=str(config.source_dir), message="正在创建副本")
+    if config.source_dir.is_file():
+        config.output_dir.mkdir(parents=True)
+        shutil.copy2(config.source_dir, config.output_dir / config.source_dir.name)
+    else:
+        shutil.copytree(config.source_dir, config.output_dir, ignore=_safe_copy_ignore)
     emit_progress("copy", 1, 1, path=str(config.output_dir), message="目录复制完成")
 
     engine = ReplacementEngine(effective_rules)
@@ -437,7 +448,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                 rules_added = False
                 for chunk in detected_chunks:
                     for ent in detector.extract(chunk):
-                        if ent.entity_type in OPT_IN_ONLY_ENTITY_TYPES:
+                        if ent.review_only or ent.entity_type in OPT_IN_ONLY_ENTITY_TYPES:
                             continue
                         if ent.value and ent.value not in existing_rule_finds:
                             effective_rules.append(
@@ -504,7 +515,13 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
 
         if ext in SUPPORTED_EXTENSIONS and (opts.replace_content or opts.clear_metadata):
             try:
-                res = process_document(f_path, engine, opts, dry_run=False)
+                if ext == ".pdf":
+                    res = process_pdf(
+                        f_path, engine, opts,
+                        on_page=pdf_progress("content", rel, idx - 1, total_docs),
+                    )
+                else:
+                    res = process_document(f_path, engine, opts, dry_run=False)
                 if res is not None:
                     if res.converted_path is not None:
                         effective_rel_after_conv = _rel_posix(res.converted_path, out_root)
@@ -581,7 +598,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                     desired = f"{opts.anonymous_file_prefix}{file_counter:03d}{old_path.suffix}"
                     hits = {"__anonymous__": 1}
                 else:
-                    desired, hits = engine.replace_text(fname)
+                    desired, hits = engine.replace_name(fname)
 
                 if desired and desired != fname:
                     safe_name = _unique_name(parent, desired, is_dir=False)
@@ -610,7 +627,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                     desired = f"{opts.anonymous_dir_prefix}{dir_counter:03d}"
                     hits = {"__anonymous__": 1}
                 else:
-                    desired, hits = engine.replace_text(dname)
+                    desired, hits = engine.replace_name(dname)
 
                 if desired and desired != dname:
                     safe_name = _unique_name(parent, desired, is_dir=True)
