@@ -11,6 +11,7 @@ All output on stdout is newline-delimited JSON (JSON Lines) with immediate flush
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import traceback
 from pathlib import Path
@@ -41,6 +42,9 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Path to task.json configuration file.",
     )
+
+    preview_parser = subparsers.add_parser("preview", help="Read a single PDF page for local review.")
+    preview_parser.add_argument("--config", required=True, type=Path)
 
     apply_parser = subparsers.add_parser(
         "apply",
@@ -89,6 +93,13 @@ def main(argv: list[str] | None = None) -> int:
         return int(exc.code) if isinstance(exc.code, int) else 2
 
     try:
+        if args.command == "preview":
+            from engine.preview import preview_page
+
+            result = preview_page(json.loads(args.config.read_text(encoding="utf-8")))
+            emit_result("preview", result)
+            return 0
+
         if args.command == "scan":
             config = TaskConfig.from_file(args.config)
             result = scan_directory(config)

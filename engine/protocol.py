@@ -95,6 +95,18 @@ class TaskOptions:
     whitelist: list[str] = field(default_factory=list)
 
 
+def default_output(source: Path, name: str, suffix: str = "_masked") -> Path:
+    if not suffix or "/" in suffix or "\\" in suffix or "\0" in suffix:
+        raise ValueError("副本后缀不能包含路径分隔符。")
+    base = f"{name}{suffix}"
+    candidate = source.parent / base
+    number = 2
+    while candidate.exists() or (source.parent / f"{candidate.name}_cloak_map.json").exists():
+        candidate = source.parent / f"{base}_{number}"
+        number += 1
+    return candidate
+
+
 @dataclass(slots=True)
 class TaskConfig:
     source_dir: Path
@@ -104,6 +116,7 @@ class TaskConfig:
     exclude_paths: set[str] = field(default_factory=set)
     table_column_strategies: list[dict[str, Any]] = field(default_factory=list)
     source_revision: str | None = None
+    automatic_suffix: str | None = None
 
     @classmethod
     def from_file(cls, config_path: Path) -> "TaskConfig":
@@ -124,18 +137,10 @@ class TaskConfig:
         if output_str:
             output_dir = Path(output_str).expanduser().resolve()
         else:
-            # Auto-increment default output directory so repeat runs never collide
-            # with existing folders or overwrite a previously saved sibling cloak_map.json.
-            base_name = "File_masked" if source_dir.is_file() else f"{source_dir.name}_masked"
-            candidate = source_dir.parent / base_name
-            counter = 2
-            while (
-                candidate.exists()
-                or (source_dir.parent / f"{candidate.name}_cloak_map.json").exists()
-            ):
-                candidate = source_dir.parent / f"{base_name}_{counter}"
-                counter += 1
-            output_dir = candidate
+            output_dir = default_output(
+                source_dir, "File" if source_dir.is_file() else source_dir.name,
+                str(raw.get("output_suffix") or "_masked"),
+            )
 
         opts_raw = raw.get("options", {}) or {}
         anonymous_mode = bool(
@@ -211,6 +216,7 @@ class TaskConfig:
             exclude_paths=exclude_paths,
             table_column_strategies=table_column_strategies,
             source_revision=raw.get("source_revision"),
+            automatic_suffix=None if output_str else str(raw.get("output_suffix") or "_masked"),
         )
 
     def to_serializable_rules(self) -> list[dict[str, Any]]:

@@ -51,6 +51,7 @@ export interface TaskConfigPayload {
   source_dir: string;
   source_revision?: string;
   output_dir?: string;
+  output_suffix?: string;
   rules: Array<{
     find: string;
     replace: string;
@@ -146,7 +147,15 @@ export interface TableColumnProfile {
 export interface EntityLocation {
   path: string;
   page?: number | null;
-  source?:
+  offset: number;
+  match: string;
+  before?: string;
+  after?: string;
+  sheet?: string;
+  cell?: string;
+  source:
+    | "directory"
+    | "root"
     | "name"
     | "text"
     | "pdf"
@@ -168,12 +177,16 @@ export interface DetectedEntityItem {
   file_count: number;
   review_only?: boolean;
   variants?: string[];
-  locations?: EntityLocation[];
+  locations: EntityLocation[];
+  manual_index?: number;
+  path_count: number;
 }
 
 export interface ScanResult {
   source_dir: string;
   source_revision: string;
+  source_name: string;
+  source_is_file: boolean;
   output_dir: string;
   summary: {
     total_dirs_scanned: number;
@@ -219,4 +232,13 @@ export interface RestoreResult {
     total_warnings: number;
   };
   warnings: EngineWarning[];
+}
+
+export interface PagePreview {
+  image: string;
+  width: number;
+  height: number;
+  page: number;
+  pages: number;
+  marks: Record<string, [number, number, number, number][]>;
 }

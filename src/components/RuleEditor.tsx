@@ -12,17 +12,15 @@ import type {
   ReplacementHistoryRecord,
   TermHistoryOption,
 } from "../lib/history";
-import type { ReplacementRule, TaskOptions } from "../types/engine";
+import type { ReplacementRule } from "../types/engine";
 
 interface RuleEditorProps {
   rules: ReplacementRule[];
-  options: TaskOptions;
   disabled?: boolean;
   historyCount?: number;
   termHistoryIndex?: Map<string, TermHistoryOption[]>;
   historyRecords?: ReplacementHistoryRecord[];
   onRulesChange: (rules: ReplacementRule[]) => void;
-  onOptionsChange: (options: TaskOptions) => void;
   onOpenHistory?: () => void;
   onApplyHistoryRecord?: (
     record: ReplacementHistoryRecord,
@@ -41,13 +39,11 @@ function createRule(find = "", replace = ""): ReplacementRule {
 
 export function RuleEditor({
   rules,
-  options,
   disabled,
   historyCount = 0,
   termHistoryIndex,
   historyRecords,
   onRulesChange,
-  onOptionsChange,
   onOpenHistory,
   onApplyHistoryRecord,
   onError,
@@ -150,19 +146,12 @@ export function RuleEditor({
     }
   };
 
-  const toggleOption = (key: keyof TaskOptions) => {
-    onOptionsChange({
-      ...options,
-      [key]: !options[key],
-    });
-  };
-
   return (
     <section className="rounded-2xl border border-slate-200 bg-white px-5 py-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
       <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
         <h2 className="flex items-center gap-2 text-sm font-semibold text-slate-800 dark:text-slate-100">
           <SlidersHorizontal className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
-          {t.step2Title}
+          {isZh ? "补充替换词" : "Manual replacements"}
         </h2>
         <div className="flex flex-wrap items-center gap-2">
           {onOpenHistory && (
@@ -324,33 +313,6 @@ export function RuleEditor({
           </table>
         </div>
       )}
-
-      <div className="mt-3 flex flex-wrap gap-x-5 gap-y-3">
-        {(
-          [
-            ["rename_files", t.optRenameFiles],
-            ["rename_dirs", t.optRenameDirs],
-            ["replace_content", t.optReplaceContent],
-            ["clear_metadata", t.optClearMetadata],
-            ["case_sensitive", t.optCaseSensitive],
-            ["anonymous_mode", t.optAnonymousMode],
-          ] as Array<[keyof TaskOptions, string]>
-        ).map(([key, label]) => (
-          <label
-            key={key}
-            className="flex cursor-pointer items-center gap-1.5 text-xs text-slate-700 hover:text-indigo-600 dark:text-slate-200"
-          >
-            <input
-              type="checkbox"
-              disabled={disabled}
-              checked={Boolean(options[key])}
-              onChange={() => toggleOption(key)}
-              className="h-3.5 w-3.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 dark:border-slate-600"
-            />
-            <span>{label}</span>
-          </label>
-        ))}
-      </div>
     </section>
   );
 }

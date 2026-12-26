@@ -25,6 +25,7 @@ class Run:
 class PageText:
     text: str
     runs: list[tuple[int, Run]]
+    unreadable: bool = False
     # Map image pixels to unrotated page points, including cropped/rotated pages.
     to_page: fitz.Matrix | None = None
     size: tuple[int, int] = (0, 0)
@@ -116,21 +117,34 @@ def native_page_text(page: fitz.Page) -> PageText:
     else:
         raw = page.get_text("rawdict", flags=flags)
     runs = []
+    unreadable = False
     for block in raw["blocks"]:
         for line in block.get("lines", []):
+            for span in line["spans"]:
+                # Symbol and Wingdings intentionally map mathematical symbols
+                # and bullets to private-use codepoints. Their presence does
+                # not imply the page is a failed text extraction.
+                font = span.get("font", "").split("+")[-1].lower()
+                if font.startswith(("symbol", "wingdings", "webdings", "mtextra")):
+                    continue
+                private = sum("\ue000" <= ch["c"] <= "\uf8ff" for ch in span["chars"])
+                if private >= 2:
+                    unreadable = True
             chars = [c for span in line["spans"] for c in span["chars"]]
             text = "".join(c["c"] for c in chars)
             if text.strip():
                 boxes = [c["bbox"] for c in chars for _ in c["c"]]
                 runs.append(Run(text, fitz.Rect(line["bbox"]), glyphs=boxes))
-    return _in_reading_order(runs)
+    layout = _in_reading_order(runs)
+    layout.unreadable = unreadable
+    return layout
 
 
 def ocr_page_text(page: fitz.Page, native: PageText) -> tuple[PageText | None, str | None]:
     """Read text in images even when a page already has a title, footer or text layer."""
     areas = [fitz.Rect(img["bbox"]) for img in page.get_image_info()]
     areas = [area for area in areas if area.width >= 12 and area.height >= 4]
-    bad_text = any(c in "\ufffd\x00" or "\ue000" <= c <= "\uf8ff" for c in native.text)
+    bad_text = native.unreadable or "\ufffd" in native.text or "\x00" in native.text
     outlines = not native.text.strip() and bool(page.get_drawings())
     if not (areas or bad_text or outlines):
         return None, None

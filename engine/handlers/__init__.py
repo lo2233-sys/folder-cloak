@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -47,6 +48,21 @@ REVERSIBLE_CONTENT_EXTENSIONS: frozenset[str] = (
 )
 
 
+def _embedded_review(path: Path) -> list[dict[str, Any]]:
+    """Report embedded content not covered by the Office text handlers."""
+    with zipfile.ZipFile(path) as package:
+        names = package.namelist()
+    objects = sum(name.startswith(("word/embeddings/", "xl/embeddings/")) for name in names)
+    images = sum("/media/" in name and not name.endswith("/") for name in names)
+    if objects or images:
+        return [{
+            "code": "office_embedded_review",
+            "message": "文档含内嵌图片或对象，正文替换不覆盖其中内容，请单独核对",
+            "images": images, "objects": objects,
+        }]
+    return []
+
+
 def process_document(
     file_path: Path,
     engine: ReplacementEngine,
@@ -56,20 +72,18 @@ def process_document(
     """Dispatch a supported document to its format handler."""
     ext = file_path.suffix.lower()
 
-    if ext == ".docx":
-        from engine.handlers.docx_handler import process_docx
+    if ext in MODERN_OFFICE_EXTENSIONS:
+        warnings = _embedded_review(file_path) if options.replace_content else []
+        if ext == ".docx":
+            from engine.handlers.docx_handler import process_docx as handler
+        elif ext == ".pptx":
+            from engine.handlers.pptx_handler import process_pptx as handler
+        else:
+            from engine.handlers.xlsx_handler import process_xlsx as handler
 
-        return process_docx(file_path, engine, options, dry_run=dry_run)
-
-    if ext in {".xlsx", ".xlsm"}:
-        from engine.handlers.xlsx_handler import process_xlsx
-
-        return process_xlsx(file_path, engine, options, dry_run=dry_run)
-
-    if ext == ".pptx":
-        from engine.handlers.pptx_handler import process_pptx
-
-        return process_pptx(file_path, engine, options, dry_run=dry_run)
+        result = handler(file_path, engine, options, dry_run=dry_run)
+        result.warnings.extend(warnings)
+        return result
 
     if ext == ".pdf":
         from engine.handlers.pdf_handler import process_pdf

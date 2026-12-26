@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from engine.contacts import contact_key
+from engine.occurrences import Occurrences
 from engine.handlers import (
     LEGACY_OFFICE_EXTENSIONS,
     SUPPORTED_EXTENSIONS,
@@ -21,7 +21,7 @@ from engine.handlers import (
 from engine.handlers.image_handler import IMAGE_EXTENSIONS, extract_image_ocr_text
 from engine.handlers.pdf_handler import process_pdf
 from engine.handlers.text_handler import TEXT_EXTENSIONS, _read_text_with_encoding
-from engine.privacy_detector import PrivacyDetector, extract_rare_term_candidates
+from engine.privacy_detector import PrivacyDetector
 from engine.protocol import (
     TaskConfig,
     TaskOptions,
@@ -32,6 +32,7 @@ from engine.rules import ReplacementEngine, merge_counts
 from engine.table_profiler import profile_workbook
 
 CLOAK_MAP_FILENAME = "cloak_map.json"
+SYSTEM_INDEX_FILES = frozenset({".DS_Store", "Thumbs.db"})
 
 
 def is_cloak_map_file(filename: str) -> bool:
@@ -78,11 +79,16 @@ def source_revision(root: Path) -> str:
     for directory, dirs, files in source_entries(root):
         dirs.sort()
         for name in [*dirs, *sorted(files)]:
+            if name in SYSTEM_INDEX_FILES:
+                continue
             entry = Path(directory) / name
             stat = entry.lstat()
             # Length-independent delimiter; filenames cannot contain NUL.
             signature.update(os.fsencode(entry))
-            signature.update(f"\0{stat.st_mode},{stat.st_size},{stat.st_mtime_ns}\0".encode())
+            if entry.is_dir() and not entry.is_symlink():
+                signature.update(b"\\0dir\\0")
+            else:
+                signature.update(f"\\0{stat.st_mode},{stat.st_size},{stat.st_mtime_ns}\\0".encode())
     return signature.hexdigest()
 
 
@@ -312,6 +318,8 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
         dirnames[:] = kept_dirnames
 
         for f in filenames:
+            if f in SYSTEM_INDEX_FILES:
+                continue
             f_path = base / f
             rel = _rel_posix(f_path, source_dir)
             if f_path.is_symlink():
@@ -345,49 +353,7 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
     total_rule_hits: dict[str, int] = {}
 
     table_columns: list[dict[str, Any]] = []
-    # (entity_type, value) -> {entity_type, value, suggested_mask, country, count, files: set}
-    entity_agg: dict[tuple[str, str], dict[str, Any]] = {}
-    # Collect only when the user requested project/site aliases.
-    rare_corpus: list[tuple[str, str, bool]] = []
-
-    include_aliases = detector is not None and "other" in detector.enabled_types
-    detected_by_path: dict[str, set[tuple[str, str]]] = {}
-
-    def _record_entities(text: str, rel: str, page: int | None = None, source: str = "text") -> None:
-        if detector is None or not text:
-            return
-        if include_aliases:
-            rare_corpus.append((text, rel, source == "name"))
-        for ent in detector.extract(
-            text, ocr=source == "ocr", standalone=source not in {"name", "excel"}
-        ):
-            # Keep raw spellings for exact replacement. A name split by PDF glyph
-            # spacing or a phone with/without separators is one review decision.
-            identity = contact_key(ent.value) if ent.entity_type in {"phone", "person"} else ent.value
-            key = (ent.entity_type, identity)
-            detected_by_path.setdefault(rel, set()).add(key)
-            item = entity_agg.setdefault(
-                key,
-                {
-                    "entity_type": ent.entity_type,
-                    "value": ent.value,
-                    "suggested_mask": ent.suggested_mask,
-                    "country": ent.country,
-                    "review_only": ent.review_only,
-                    "variants": [],
-                    "count": 0,
-                    "files": set(),
-                    "locations": [],
-                },
-            )
-            item["count"] += ent.count
-            item["files"].add(rel)
-            item["review_only"] &= ent.review_only
-            if ent.value not in item["variants"]:
-                item["variants"].append(ent.value)
-            location = {"path": rel, "source": source, "page": page}
-            if len(item["locations"]) < 8 and location not in item["locations"]:
-                item["locations"].append(location)
+    index = Occurrences(detector, config.rules)
 
     def _record_excel(path: Path, rel: str) -> None:
         profiles, chunks = profile_workbook(
@@ -395,10 +361,16 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
             rel,
             enabled_types=set(config.options.auto_detect_types),
             whitelist=config.options.whitelist,
+            on_cell=lambda text, sheet, cell: index.observe(
+                text, rel, kind="excel", sheet=sheet, cell=cell, discover=False
+            ),
         )
         table_columns.extend(cp.to_dict() for cp in profiles)
         for chunk in chunks:
-            _record_entities(chunk, rel, source="excel")
+            index.observe(chunk, rel, kind="excel", index=False)
+
+    if source.is_dir() and config.options.rename_dirs:
+        index.observe(source.name, ".", kind="root")
 
     # 1. Scan directory names
     for idx, d_path in enumerate(dirs, start=1):
@@ -406,19 +378,17 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
         new_name, name_hits = _preview_name(
             d_path.name, is_dir=True, engine=engine, config=config, counter=idx
         )
-        if detector is not None and config.options.rename_dirs:
-            _record_entities(d_path.name, rel, source="name")
-        if new_name != d_path.name or rel in detected_by_path:
-            dir_previews.append(
-                {
-                    "path": rel,
-                    "original_name": d_path.name,
-                    "proposed_name": new_name,
-                    "hits": name_hits,
-                    "auto_entity_count": len(detected_by_path.get(rel, ())),
-                }
-            )
-            merge_counts(total_rule_hits, name_hits)
+        if config.options.rename_dirs:
+            index.observe(d_path.name, rel, kind="directory")
+        dir_previews.append(
+            {
+                "path": rel,
+                "original_name": d_path.name,
+                "proposed_name": new_name,
+                "hits": name_hits,
+            }
+        )
+        merge_counts(total_rule_hits, name_hits)
 
         processed += 1
         if not quiet:
@@ -430,8 +400,8 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
         new_name, name_hits = _preview_name(
             f_path.name, is_dir=False, engine=engine, config=config, counter=idx
         )
-        if detector is not None and config.options.rename_files:
-            _record_entities(f_path.stem, rel, source="name")
+        if config.options.rename_files:
+            index.observe(f_path.stem, rel, kind="name")
 
         content_hits: dict[str, int] = {}
         file_warnings: list[dict[str, Any]] = []
@@ -454,8 +424,8 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
                         engine,
                         config.options,
                         dry_run=True,
-                        on_text=(lambda text, page, source: _record_entities(text, rel, page, source))
-                        if detector is not None
+                        on_text=(lambda text, page, source: index.observe(text, rel, page, source))
+                        if detector is not None or engine.has_rules
                         else None,
                         on_page=None if quiet else pdf_progress("scan", rel, processed, total_items),
                     )
@@ -474,7 +444,12 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
 
         # PDFs are inspected in the same pass as preview, including the image layer.
         previous_cols = len(table_columns)
-        if detector is not None and config.options.replace_content and supported and ext != ".pdf":
+        if (
+            (detector or engine.has_rules)
+            and config.options.replace_content
+            and supported
+            and ext != ".pdf"
+        ):
 
             def inspect(path: Path) -> None:
                 if path.suffix.lower() in {".xlsx", ".xlsm"}:
@@ -484,7 +459,7 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
                     known = {w.get("code") for w in file_warnings}
                     file_warnings.extend(w for w in extract_warnings if w.get("code") not in known)
                     for chunk in chunks:
-                        _record_entities(chunk, rel, source="ocr" if ext in IMAGE_EXTENSIONS else "text")
+                        index.observe(chunk, rel, kind="ocr" if ext in IMAGE_EXTENSIONS else "text")
 
             try:
                 if ext in LEGACY_OFFICE_EXTENSIONS:
@@ -524,59 +499,46 @@ def scan_directory(config: TaskConfig, quiet: bool = False) -> dict[str, Any]:
         merge_counts(total_rule_hits, name_hits)
         merge_counts(total_rule_hits, content_hits)
 
-        auto_count = len(detected_by_path.get(rel, ()))
-        col_count = len(table_columns) - previous_cols
-        if new_name != f_path.name or content_hits or file_warnings or auto_count or col_count:
-            file_previews.append(
-                {
-                    "path": rel,
-                    "original_name": f_path.name,
-                    "proposed_name": new_name,
-                    "name_changed": new_name != f_path.name,
-                    "name_hits": name_hits,
-                    "content_hits": content_hits,
-                    "auto_entity_count": auto_count,
-                    "column_count": col_count,
-                    "content_hit_count": sum(content_hits.values()),
-                    "supported_document": supported,
-                    "warnings": file_warnings,
-                }
-            )
+        file_previews.append(
+            {
+                "path": rel,
+                "original_name": f_path.name,
+                "proposed_name": new_name,
+                "name_changed": new_name != f_path.name,
+                "name_hits": name_hits,
+                "content_hits": content_hits,
+                "column_count": len(table_columns) - previous_cols,
+                "content_hit_count": sum(content_hits.values()),
+                "supported_document": supported,
+                "warnings": file_warnings,
+            }
+        )
 
         processed += 1
         if not quiet:
             emit_progress("scan", processed, total_items, path=rel, message="扫描文件")
 
-    detected_entities = [
-        {
-            "entity_type": item["entity_type"],
-            "value": item["value"],
-            "suggested_mask": item["suggested_mask"],
-            "country": item["country"],
-            "count": item["count"],
-            "file_count": len(item["files"]),
-            "review_only": item["review_only"],
-            "locations": item["locations"],
-            **({"variants": item["variants"]} if len(item["variants"]) > 1 else {}),
-        }
-        for item in sorted(
-            entity_agg.values(),
-            key=lambda x: (x["entity_type"], -x["count"], x["value"]),
-        )
+    detected_entities, counts = index.resolve()
+    for entry in [*dir_previews, *file_previews]:
+        entry["auto_entity_count"] = counts.get(entry["path"], 0)
+    dir_previews = [
+        d for d in dir_previews if d["auto_entity_count"] or d["original_name"] != d["proposed_name"]
     ]
-
-    if detector is not None and "other" in config.options.auto_detect_types and rare_corpus:
-        existing_vals = {item["value"] for item in detected_entities}
-        rare_cands = extract_rare_term_candidates(
-            rare_corpus,
-            existing_vals,
-            whitelist=config.options.whitelist,
-        )
-        detected_entities.extend(rare_cands)
+    file_previews = [
+        f
+        for f in file_previews
+        if f["auto_entity_count"]
+        or f["name_changed"]
+        or f["content_hits"]
+        or f["warnings"]
+        or f["column_count"]
+    ]
 
     return {
         "source_dir": str(source),
         "source_revision": revision,
+        "source_name": source.name,
+        "source_is_file": source.is_file(),
         "output_dir": str(config.output_dir),
         "summary": {
             "total_dirs_scanned": len(dirs),

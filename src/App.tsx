@@ -1,18 +1,20 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
-  AlertCircle,
-  CheckCircle2,
-  Clock,
-  ExternalLink,
+  CircleAlert,
+  History,
+  CopyCheck,
   Moon,
-  Play,
-  RotateCcw,
   ScanSearch,
-  Settings,
-  Shield,
+  Settings2,
+  ShieldCheck,
   Sun,
   X,
+  Plus,
+  ChevronRight,
+  RefreshCw,
+  Files,
 } from "lucide-react";
+import { RunSummary, Warnings } from "./components/RunSummary";
 import { AutoPrivacyBar } from "./components/AutoPrivacyBar";
 import { DropZone } from "./components/DropZone";
 import { EntityReview } from "./components/EntityReview";
@@ -31,7 +33,6 @@ import {
   needsReview,
 } from "./lib/privacy";
 import { useSettings } from "./contexts/SettingsContext";
-import { formatMsg } from "./i18n/translations";
 import {
   buildTermHistoryIndex,
   loadHistory,
@@ -138,7 +139,7 @@ export default function App() {
   const scanSignature = JSON.stringify([
     sourceDir,
     options,
-    rules,
+    rules.filter((r) => r.find.trim()),
     autoDetect,
     autoDetectTypes,
     whitelistText,
@@ -148,9 +149,9 @@ export default function App() {
   ]);
   const scanResult =
     lastScan?.signature === scanSignature ? lastScan.data : null;
-  const reviewRef = useRef<HTMLDivElement>(null);
-  const resultRef = useRef<HTMLElement>(null);
-  const progressRef = useRef<HTMLDivElement>(null);
+  const [showReview, setShowReview] = useState(false);
+  const [rulesOpen, setRulesOpen] = useState(false);
+  const [scopeOpen, setScopeOpen] = useState(false);
   const [excludedPaths, setExcludedPaths] = useState<Set<string>>(new Set());
   const [columnStrategies, setColumnStrategies] = useState<
     Record<string, TableColumnStrategy>
@@ -176,27 +177,18 @@ export default function App() {
     () => rules.filter((r) => r.find.trim()),
     [rules],
   );
-  const entities = useMemo(() => {
-    // Manual rules take priority. A disabled auto-rule must never appear to
-    // cancel a manual rule for the same value.
-    return (scanResult?.detected_entities ?? [])
-      .filter((ent) =>
-        (ent.variants ?? [ent.value]).some(
-          (value) =>
-            !manualRules.some((rule) =>
-              (rule.case_sensitive ?? options.case_sensitive)
-                ? rule.find === value
-                : rule.find.toLowerCase() === value.toLowerCase(),
-            ),
-        ),
-      )
-      .sort(
+  const entities = useMemo(
+    () =>
+      [...(scanResult?.detected_entities ?? [])].sort(
         (a, b) =>
           Number(needsReview(a)) - Number(needsReview(b)) ||
           PRIVACY_TYPES.indexOf(a.entity_type) -
-            PRIVACY_TYPES.indexOf(b.entity_type),
-      );
-  }, [scanResult, manualRules, options.case_sensitive]);
+            PRIVACY_TYPES.indexOf(b.entity_type) ||
+          Number(!a.locations.some((l) => l.page)) -
+            Number(!b.locations.some((l) => l.page)),
+      ),
+    [scanResult],
+  );
   const selectedCount = entities.filter((e) =>
     selectedEntityKeys.has(makeEntityKey(e)),
   ).length;
@@ -206,7 +198,7 @@ export default function App() {
       (columnStrategies[makeColumnKey(c)] ?? c.default_strategy) !== "skip",
   ).length;
   const noReplacements =
-    !manualRules.length &&
+    !manualRules.some((_, i) => !entities.some((e) => e.manual_index === i)) &&
     !selectedCount &&
     !columnCount &&
     !options.anonymous_mode;
@@ -222,13 +214,6 @@ export default function App() {
     !sourceDir.trim() ||
     nothingSelected ||
     (!hasScope && !options.clear_metadata);
-
-  useEffect(() => {
-    if (running || errorMessage)
-      progressRef.current?.scrollIntoView({ block: "start" });
-    else if (applyResult) resultRef.current?.scrollIntoView({ block: "start" });
-    else if (scanResult) reviewRef.current?.scrollIntoView({ block: "start" });
-  }, [scanResult, applyResult, running, errorMessage]);
 
   useEffect(() => {
     setApplyResult(null);
@@ -312,6 +297,8 @@ export default function App() {
       } else if (e.key === "Escape") {
         setSettingsOpen(false);
         setHistoryModalOpen(false);
+        setRulesOpen(false);
+        setScopeOpen(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -330,35 +317,29 @@ export default function App() {
   const buildPayload = (includeSmartSelections: boolean): TaskConfigPayload => {
     const cleanSource = sourceDir.trim().replace(/[\\/]+$/, "");
     const suffix = settings.defaultOutputSuffix.trim() || "_masked";
-    const resolvedOutput =
-      outputDir.trim() ||
-      (cleanSource && suffix !== "_masked"
-        ? `${cleanSource}${suffix}`
-        : undefined);
-
-    const explicit = manualRules.map((r) => ({
-      find: r.find,
-      replace: r.replace,
-      case_sensitive: r.case_sensitive,
-    }));
-
     const currentWhitelist = parseWhitelist();
+    const review = includeSmartSelections && !!scanResult;
+    const explicit: TaskConfigPayload["rules"] = [];
+    for (const [i, rule] of manualRules.entries()) {
+      const item = review
+        ? entities.find((ent) => ent.manual_index === i)
+        : undefined;
+      const key = item && makeEntityKey(item);
+      if (key && !selectedEntityKeys.has(key)) continue;
+      explicit.push({
+        find: rule.find,
+        replace: key ? (customEntityMasks[key] ?? rule.replace) : rule.replace,
+        case_sensitive: rule.case_sensitive ?? options.case_sensitive,
+      });
+    }
     const autoEntityRules: TaskConfigPayload["rules"] = [];
-    if (includeSmartSelections && autoDetect && scanResult) {
-      const existing = new Set<string>();
+    if (review) {
+      const existing = new Set(explicit.map((r) => r.find));
       for (const ent of entities) {
         const key = makeEntityKey(ent);
         if (!selectedEntityKeys.has(key)) continue;
         for (const value of ent.variants ?? [ent.value]) {
-          if (
-            existing.has(value) ||
-            explicit.some((r) =>
-              (r.case_sensitive ?? options.case_sensitive)
-                ? r.find === value
-                : r.find.toLowerCase() === value.toLowerCase(),
-            )
-          )
-            continue;
+          if (existing.has(value)) continue;
           autoEntityRules.push({
             find: value,
             replace: customEntityMasks[key] ?? ent.suggested_mask,
@@ -392,7 +373,8 @@ export default function App() {
       source_revision: includeSmartSelections
         ? scanResult?.source_revision
         : undefined,
-      output_dir: resolvedOutput,
+      output_dir: outputDir.trim() || undefined,
+      output_suffix: suffix,
       rules: [...explicit, ...autoEntityRules],
       options: {
         ...options,
@@ -455,6 +437,7 @@ export default function App() {
         new Set([...excludedPaths].filter((path) => paths.has(path))),
       );
       setLastScan({ data: res, signature: scanSignature });
+      setShowReview(true);
       setCustomEntityMasks(masks);
       setColumnStrategies(strategies);
       setSelectedEntityKeys(checked);
@@ -504,7 +487,9 @@ export default function App() {
         (res.stats.content_hits_by_rule[value] ?? 0) > 0 ||
         (res.stats.name_hits_by_rule[value] ?? 0) > 0;
       const missed = payload.rules
-        .slice(manualRules.length)
+        .filter(
+          (rule) => !manualRules.some((manual) => manual.find === rule.find),
+        )
         .filter((rule) => !changed(rule.find));
       if (missed.length) {
         warnings.push({
@@ -721,374 +706,113 @@ export default function App() {
     updateSettings({ theme: isDark ? "light" : "dark" });
   };
 
+  const reviewing = !!scanResult && showReview;
+  const warningCount = (scanResult?.warnings ?? []).filter(
+    (w) => w.code !== "legacy_office_will_convert",
+  ).length;
+  const onSourceChange = (path: string) => {
+    setSourceDir(path);
+    setLastScan(null);
+    setShowReview(false);
+    resetRunState();
+    setApplyResult(null);
+    setExcludedPaths(new Set());
+    setColumnStrategies({});
+    setSelectedEntityKeys(new Set());
+    setCustomEntityMasks({});
+  };
+  const openRules = () => {
+    if (!rules.length) setRules([{ id: "draft", find: "", replace: "" }]);
+    setRulesOpen(true);
+  };
+  const scopeControls = [
+    ["rename_files", t.optRenameFiles],
+    ["rename_dirs", t.optRenameDirs],
+    ["replace_content", t.optReplaceContent],
+    ["clear_metadata", t.optClearMetadata],
+    ["case_sensitive", t.optCaseSensitive],
+    ["anonymous_mode", t.optAnonymousMode],
+  ] as const;
+  const warningSummary = zh
+    ? warningCount + " 处需核对"
+    : warningCount + " to check";
+  const choices = entities
+    .filter(needsReview)
+    .filter((e) => !selectedEntityKeys.has(makeEntityKey(e))).length;
   return (
-    <div className="min-h-screen bg-slate-50 pb-5 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
-      <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/90 backdrop-blur dark:border-slate-800 dark:bg-slate-900/90">
-        <div className="mx-auto flex max-w-5xl items-center justify-between gap-3 px-6 py-3.5">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-xs">
-              <Shield className="h-5 w-5" />
-            </div>
-            <div>
-              <h1 className="text-sm font-bold tracking-tight text-slate-900 dark:text-slate-100">
-                Folder Cloak
-              </h1>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                {t.appSubtitle}
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <nav className="flex rounded-xl bg-slate-100 p-1 text-xs font-medium dark:bg-slate-800">
-              <button
-                type="button"
-                onClick={() => setActiveTab("mask")}
-                className={`rounded-lg px-3 py-1.5 transition ${
-                  activeTab === "mask"
-                    ? "bg-white text-indigo-700 shadow-2xs dark:bg-slate-900 dark:text-indigo-300"
-                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
-                }`}
-              >
-                {t.tabMask}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab("restore")}
-                className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 transition ${
-                  activeTab === "restore"
-                    ? "bg-white text-indigo-700 shadow-2xs dark:bg-slate-900 dark:text-indigo-300"
-                    : "text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100"
-                }`}
-              >
-                <RotateCcw className="h-3.5 w-3.5" />
-                {t.tabRestore}
-              </button>
-            </nav>
-
-            <button
-              type="button"
-              disabled={running}
-              onClick={() => setHistoryModalOpen(true)}
-              title={
-                locale === "zh-CN" ? "历史替换记录" : "Replacement History"
-              }
-              className="relative flex h-8 items-center justify-center gap-1 rounded-xl border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-            >
-              <Clock className="h-3.5 w-3.5 text-amber-600 dark:text-amber-400" />
-              <span className="hidden sm:inline">
-                {locale === "zh-CN" ? "历史" : "History"}
-              </span>
-              {historyRecords.length > 0 && (
-                <span className="rounded-full bg-amber-100 px-1.5 text-[10px] font-semibold text-amber-800 dark:bg-amber-950 dark:text-amber-300">
-                  {historyRecords.length}
-                </span>
-              )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSettingsOpen(true)}
-              title={`${t.tabSettings} (${navigator.platform.toLowerCase().includes("mac") ? "⌘," : "Ctrl+,"})`}
-              className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-            >
-              <Settings className="h-4 w-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={toggleQuickTheme}
-              title={isDark ? t.themeLight : t.themeDark}
-              className="flex h-8 w-8 items-center justify-center rounded-xl border border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-slate-700"
-            >
-              {isDark ? (
-                <Sun className="h-4 w-4 text-amber-400" />
-              ) : (
-                <Moon className="h-4 w-4 text-indigo-600" />
-              )}
-            </button>
-          </div>
+    <div className="cloak">
+      <header className="app-header">
+        <div className="brand">
+          <img
+            src={new URL("../docs/app-icon.png", import.meta.url).href}
+            alt=""
+          />
+          Folder Cloak
+        </div>
+        <nav>
+          <button
+            disabled={running}
+            aria-pressed={activeTab === "mask"}
+            onClick={() => setActiveTab("mask")}
+          >
+            {zh ? "文件脱敏" : t.tabMask}
+          </button>
+          <button
+            disabled={running}
+            aria-pressed={activeTab === "restore"}
+            onClick={() => setActiveTab("restore")}
+          >
+            {t.tabRestore}
+          </button>
+        </nav>
+        <div className="nav-tools push">
+          <button
+            className="text-button"
+            disabled={running}
+            onClick={() => setHistoryModalOpen(true)}
+          >
+            <History size={16} />
+            {zh ? "历史记录" : "History"}
+          </button>
+          <span className="tool-separator" />
+          <button
+            className="icon-button"
+            onClick={toggleQuickTheme}
+            title={isDark ? t.themeLight : t.themeDark}
+          >
+            {isDark ? <Sun size={17} /> : <Moon size={17} />}
+          </button>
+          <button
+            className="icon-button"
+            title={t.tabSettings}
+            onClick={() => setSettingsOpen(true)}
+          >
+            <Settings2 size={18} />
+          </button>
         </div>
       </header>
-
-      <main className="mx-auto mt-4 max-w-5xl space-y-4 px-5">
-        {!isTauriRuntime() && (
-          <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-800 dark:border-amber-900 dark:bg-amber-950/50 dark:text-amber-300">
-            {t.browserPreviewBanner}
-          </div>
-        )}
-
-        <div ref={progressRef} className="scroll-mt-20 empty:hidden">
-          {errorMessage && (
-            <div className="flex items-start gap-2 rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800 dark:border-rose-900 dark:bg-rose-950/50 dark:text-rose-300">
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600 dark:text-rose-400" />
-              <span className="break-all">{errorMessage}</span>
-            </div>
-          )}
-
-          {(running || activeTab === "restore") && (
-            <ProgressBar
-              running={running}
-              progress={progress}
-              warnings={liveWarnings}
-            />
-          )}
+      {errorMessage && (
+        <div role="alert" className="error-line">
+          <CircleAlert size={17} />
+          {errorMessage}
+          <button
+            className="push icon-button"
+            onClick={() => setErrorMessage(null)}
+          >
+            <X size={16} />
+          </button>
         </div>
-
-        {activeTab === "mask" && (
-          <>
-            <DropZone
-              sourceDir={sourceDir}
-              outputDir={outputDir}
-              disabled={running}
-              onSourceChange={(p) => {
-                setSourceDir(p);
-                setLastScan(null);
-                resetRunState();
-                setApplyResult(null);
-                setExcludedPaths(new Set());
-                setColumnStrategies({});
-                setSelectedEntityKeys(new Set());
-                setCustomEntityMasks({});
-              }}
-              onOutputChange={setOutputDir}
-              onError={setErrorMessage}
-            />
-
-            <AutoPrivacyBar
-              enabled={autoDetect}
-              selectedTypes={autoDetectTypes}
-              whitelistText={whitelistText}
-              disabled={running}
-              onToggleEnabled={setAutoDetect}
-              onToggleType={handleTogglePrivacyType}
-              onWhitelistChange={setWhitelistText}
-            />
-
-            <RuleEditor
-              rules={rules}
-              options={options}
-              disabled={running}
-              historyCount={historyRecords.length}
-              termHistoryIndex={termHistoryIndex}
-              historyRecords={historyRecords}
-              onRulesChange={setRules}
-              onOptionsChange={setOptions}
-              onOpenHistory={() => setHistoryModalOpen(true)}
-              onApplyHistoryRecord={handleApplyHistoryRecord}
-              onError={setErrorMessage}
-            />
-
-            {scanResult && (
-              <div ref={reviewRef} className="scroll-mt-20 space-y-4">
-                <EntityReview
-                  key={scanResult.source_dir}
-                  entities={entities}
-                  selected={selectedEntityKeys}
-                  masks={customEntityMasks}
-                  history={historyRecords}
-                  terms={termHistoryIndex}
-                  disabled={running}
-                  onSelect={handleSelect}
-                  onMask={(key, mask) =>
-                    setCustomEntityMasks((prev) => {
-                      const next = { ...prev };
-                      if (mask === undefined) delete next[key];
-                      else next[key] = mask;
-                      return next;
-                    })
-                  }
-                  onHistory={handleApplyHistoryRecord}
-                />
-                <ColumnPreview
-                  tableColumns={scanResult.table_columns ?? []}
-                  columnStrategies={columnStrategies}
-                  excludedPaths={excludedPaths}
-                  disabled={running}
-                  onChangeColumnStrategy={(colKey, st) =>
-                    setColumnStrategies((prev) => ({ ...prev, [colKey]: st }))
-                  }
-                  onSyncSchemaStrategy={handleSyncSchemaStrategy}
-                />
-
-                <PreviewTable
-                  scanResult={scanResult}
-                  excludedPaths={excludedPaths}
-                  disabled={running}
-                  onToggleExclude={handleToggleExclude}
-                />
-              </div>
-            )}
-
-            {applyResult &&
-              (() => {
-                const preShareWarnings = (applyResult.warnings ?? []).filter(
-                  (w) => w.code !== "legacy_office_converted",
-                );
-                const hasReviewIssues = preShareWarnings.length > 0;
-                return (
-                  <section
-                    ref={resultRef}
-                    className={`scroll-mt-20 space-y-3 rounded-2xl border p-5 text-xs ${
-                      hasReviewIssues
-                        ? "border-amber-200 bg-amber-50/60 text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
-                        : "border-emerald-200 bg-emerald-50/70 text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200"
-                    }`}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex min-w-0 items-start gap-2.5 break-all">
-                        {hasReviewIssues ? (
-                          <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-amber-600 dark:text-amber-400" />
-                        ) : (
-                          <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                        )}
-                        <div>
-                          <p
-                            className={`text-sm font-semibold ${
-                              hasReviewIssues
-                                ? "text-amber-950 dark:text-amber-100"
-                                : "text-emerald-950 dark:text-emerald-100"
-                            }`}
-                          >
-                            {t.applyDoneTitle}
-                          </p>
-                          <p
-                            className={`mt-1 ${
-                              hasReviewIssues
-                                ? "text-amber-800 dark:text-amber-300"
-                                : "text-emerald-800 dark:text-emerald-300"
-                            }`}
-                          >
-                            {formatMsg(t.applyDoneStats, {
-                              processed: applyResult.stats.files_processed,
-                              modified: applyResult.stats.files_modified,
-                              meta: applyResult.stats.metadata_cleared,
-                              renamed: applyResult.stats.items_renamed,
-                            })}
-                            {(applyResult.stats.table_cells_masked ?? 0) > 0
-                              ? formatMsg(t.tableCellsMaskedStat, {
-                                  count:
-                                    applyResult.stats.table_cells_masked?.toLocaleString() ??
-                                    0,
-                                })
-                              : ""}
-                          </p>
-                          <p
-                            className={`mt-1.5 font-mono text-[11px] ${
-                              hasReviewIssues
-                                ? "font-semibold text-amber-800 dark:text-amber-300"
-                                : "text-emerald-700 dark:text-emerald-400"
-                            }`}
-                          >
-                            {hasReviewIssues
-                              ? t.outputNeedsReviewLabel
-                              : t.outputShareReadyLabel}
-                            {applyResult.output_dir}
-                          </p>
-                          <p
-                            className={`mt-0.5 font-mono text-[11px] ${
-                              hasReviewIssues
-                                ? "text-amber-700 dark:text-amber-400"
-                                : "text-emerald-700 dark:text-emerald-400"
-                            }`}
-                          >
-                            {t.mapFileLabel}
-                            {applyResult.map_path}
-                            {t.mapOutsideNote}
-                          </p>
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          openInFileManager(applyResult.output_dir)
-                        }
-                        className={`inline-flex items-center gap-1.5 rounded-xl bg-white px-3.5 py-2 font-semibold shadow-2xs ${
-                          hasReviewIssues
-                            ? "text-amber-800 hover:bg-amber-100 dark:bg-amber-900 dark:text-amber-100 dark:hover:bg-amber-800"
-                            : "text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-900 dark:text-emerald-100 dark:hover:bg-emerald-800"
-                        }`}
-                      >
-                        {t.openOutputDir}
-                        <ExternalLink className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-
-                    {preShareWarnings.length > 0 && (
-                      <div className="rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200">
-                        <div className="flex items-center gap-1.5 font-semibold text-amber-950 dark:text-amber-100">
-                          <AlertCircle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
-                          {formatMsg(t.preShareReviewTitle, {
-                            count: preShareWarnings.length,
-                          })}
-                        </div>
-                        <ul className="mt-2 max-h-36 list-disc space-y-1 overflow-y-auto pl-5 text-[11px] text-amber-800 dark:text-amber-300">
-                          {preShareWarnings.map((w, idx) => (
-                            <li key={`${w.code}-${idx}`} className="break-all">
-                              {w.path ? (
-                                <span className="font-mono font-medium">
-                                  {w.path}:{" "}
-                                </span>
-                              ) : null}
-                              {w.message}
-                            </li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-                  </section>
-                );
-              })()}
-
-            <div className="sticky bottom-0 z-[2] -mx-1 flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 bg-slate-50/95 px-1 py-4 backdrop-blur dark:border-slate-800 dark:bg-slate-950/95">
-              <p
-                role="status"
-                className="min-w-0 flex-1 text-xs leading-5 text-slate-600 dark:text-slate-300"
-              >
-                {running ? progress?.message || t.stageInit : actionHint()}
-                {!running && !!scanResult?.warnings.length && (
-                  <span className="ml-2 font-medium text-amber-700 dark:text-amber-300">
-                    {zh
-                      ? `${scanResult.warnings.length} 处需核对`
-                      : `${scanResult.warnings.length} warnings`}
-                  </span>
-                )}
-              </p>
-              <div className="flex items-center gap-2.5">
-                <button
-                  type="button"
-                  disabled={scanDisabled}
-                  onClick={handleScan}
-                  className={`inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50 ${
-                    scanResult
-                      ? "border border-slate-300 bg-white text-slate-700 hover:border-indigo-400 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                      : "bg-indigo-600 text-white hover:bg-indigo-700"
-                  }`}
-                >
-                  <ScanSearch className="h-4 w-4" />
-                  {scanResult ? (zh ? "重新扫描" : "Rescan") : t.btnDryRun}
-                </button>
-                {scanResult && (
-                  <button
-                    type="button"
-                    disabled={running}
-                    onClick={handleApply}
-                    className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    <Play className="h-3.5 w-3.5 fill-current" />
-                    {noReplacements
-                      ? zh
-                        ? "生成副本"
-                        : "Create copy"
-                      : t.btnApply}
-                  </button>
-                )}
-              </div>
-            </div>
-          </>
-        )}
-
-        {activeTab === "restore" && (
+      )}
+      {!isTauriRuntime() && (
+        <div className="browser-info">{t.browserPreviewBanner}</div>
+      )}
+      {activeTab === "restore" ? (
+        <main className="restore-page">
+          <ProgressBar
+            running={running}
+            progress={progress}
+            warnings={liveWarnings}
+          />
           <RestorePanel
             running={running}
             onStartTask={() => {
@@ -1098,8 +822,292 @@ export default function App() {
             onFinishTask={() => setRunning(false)}
             onError={setErrorMessage}
           />
-        )}
-      </main>
+        </main>
+      ) : applyResult ? (
+        <RunSummary
+          result={applyResult}
+          back={() => setApplyResult(null)}
+          start={() => {
+            onSourceChange("");
+            setOutputDir("");
+          }}
+        />
+      ) : (
+        <>
+          {reviewing && scanResult ? (
+            <EntityReview
+              scan={scanResult}
+              key={scanResult.source_revision}
+              entities={entities}
+              substitutions={buildPayload(true).rules}
+              suffix={settings.defaultOutputSuffix.trim() || "_masked"}
+              outputDir={outputDir}
+              selected={selectedEntityKeys}
+              excludedPaths={excludedPaths}
+              masks={customEntityMasks}
+              history={historyRecords}
+              terms={termHistoryIndex}
+              disabled={running}
+              onSelect={handleSelect}
+              onMask={(key, mask) =>
+                setCustomEntityMasks((prev) => {
+                  const next = { ...prev };
+                  if (mask === undefined) delete next[key];
+                  else next[key] = mask;
+                  return next;
+                })
+              }
+              onHistory={handleApplyHistoryRecord}
+              onBack={() => setShowReview(false)}
+              onOptions={() => setShowReview(false)}
+              onScope={() => setScopeOpen(true)}
+            />
+          ) : (
+            <main className="work-area">
+              <section className="setup-panel">
+                <h1>{zh ? "识别设置" : "Detection settings"}</h1>
+                <AutoPrivacyBar
+                  enabled={autoDetect}
+                  selectedTypes={autoDetectTypes}
+                  whitelistText={whitelistText}
+                  disabled={running}
+                  onToggleEnabled={setAutoDetect}
+                  onToggleType={handleTogglePrivacyType}
+                  onWhitelistChange={setWhitelistText}
+                />
+                <div className="scope-settings">
+                  <h3>{zh ? "处理范围" : "Scope"}</h3>
+                  {scopeControls.map(([key, label]) => (
+                    <label key={key}>
+                      <input
+                        type="checkbox"
+                        disabled={running}
+                        checked={options[key]}
+                        onChange={() =>
+                          setOptions((previous) => ({
+                            ...previous,
+                            [key]: !previous[key],
+                          }))
+                        }
+                      />
+                      {label}
+                    </label>
+                  ))}
+                </div>
+                <button
+                  className="add-manual"
+                  onClick={openRules}
+                  disabled={running}
+                >
+                  <Plus size={16} />
+                  {zh ? "补充替换词" : "Manual replacements"}
+                  {manualRules.length > 0 && <span>{manualRules.length}</span>}
+                  <ChevronRight size={16} className="push" />
+                </button>
+              </section>
+              <DropZone
+                sourceDir={sourceDir}
+                outputDir={outputDir}
+                disabled={running}
+                onSourceChange={onSourceChange}
+                onOutputChange={setOutputDir}
+                onError={setErrorMessage}
+              />
+            </main>
+          )}
+          <footer className="bottom-dock">
+            {reviewing && scanResult ? (
+              <>
+                <strong>
+                  {zh
+                    ? "已选 " + selectedCount + " 项"
+                    : selectedCount + " selected"}
+                </strong>
+                {choices > 0 && (
+                  <span className="warning-label">
+                    <CircleAlert size={15} />
+                    {zh ? choices + " 项待确认" : choices + " to review"}
+                  </span>
+                )}
+                <button
+                  className="text-button scope-link"
+                  onClick={() => setScopeOpen(true)}
+                >
+                  <Files size={16} />
+                  {zh ? "文件与表格" : "Files and columns"}
+                  {!!scanResult.table_columns?.length && (
+                    <span>
+                      {zh
+                        ? columnCount +
+                          " / " +
+                          scanResult.table_columns.length +
+                          " 列"
+                        : columnCount + " columns"}
+                    </span>
+                  )}
+                  {warningCount > 0 && (
+                    <span className="warning-label">{warningSummary}</span>
+                  )}
+                </button>
+                <div className="dock-buttons push">
+                  <button
+                    className="icon-button"
+                    disabled={running}
+                    onClick={handleScan}
+                    title={zh ? "重新扫描" : "Rescan"}
+                  >
+                    <RefreshCw size={16} />
+                  </button>
+                  <button className="tool-button" onClick={openRules}>
+                    <Plus size={16} />
+                    {zh ? "补充替换词" : "Add terms"}
+                  </button>
+                  <button
+                    className="tool-button primary"
+                    onClick={handleApply}
+                    disabled={running}
+                  >
+                    <CopyCheck size={17} />
+                    {noReplacements
+                      ? zh
+                        ? "生成副本"
+                        : "Create copy"
+                      : t.btnApply}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <span className="offline">
+                  <ShieldCheck size={17} />
+                  {actionHint()}
+                </span>
+                <div className="dock-buttons push">
+                  {scanResult && (
+                    <button
+                      className="tool-button"
+                      onClick={() => setShowReview(true)}
+                    >
+                      {zh ? "返回核对" : "Return to review"}
+                    </button>
+                  )}
+                  <button
+                    className="tool-button primary"
+                    onClick={handleScan}
+                    disabled={scanDisabled}
+                  >
+                    <ScanSearch size={17} />
+                    {scanResult ? (zh ? "重新扫描" : "Rescan") : t.btnDryRun}
+                  </button>
+                </div>
+              </>
+            )}
+          </footer>
+        </>
+      )}
+      {running && activeTab === "mask" && (
+        <div className="veil progress-veil" role="status">
+          <div className="progress-card">
+            <ProgressBar
+              running={running}
+              progress={progress}
+              warnings={liveWarnings.slice(-2)}
+            />
+          </div>
+        </div>
+      )}
+
+      {rulesOpen && (
+        <div className="veil" onClick={() => setRulesOpen(false)}>
+          <div
+            className="dialog-body"
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <RuleEditor
+              rules={rules}
+              disabled={running}
+              historyCount={historyRecords.length}
+              termHistoryIndex={termHistoryIndex}
+              historyRecords={historyRecords}
+              onRulesChange={setRules}
+              onOpenHistory={() => {
+                setRulesOpen(false);
+                setHistoryModalOpen(true);
+              }}
+              onApplyHistoryRecord={handleApplyHistoryRecord}
+              onError={setErrorMessage}
+            />
+            <div className="dialog-actions">
+              <button
+                className="tool-button"
+                onClick={() => setRulesOpen(false)}
+              >
+                {zh ? "关闭" : "Close"}
+              </button>
+              {sourceDir && (
+                <button
+                  className="tool-button primary"
+                  disabled={scanDisabled}
+                  onClick={() => {
+                    setRulesOpen(false);
+                    handleScan();
+                  }}
+                >
+                  {t.btnDryRun}
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+      {scopeOpen && scanResult && (
+        <div className="veil" onClick={() => setScopeOpen(false)}>
+          <div
+            className="dialog-body scope-dialog"
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="dialog-title">
+              <h2>{zh ? "文件与表格" : "Files and columns"}</h2>
+              <button
+                className="icon-button push"
+                onClick={() => setScopeOpen(false)}
+                title={zh ? "关闭" : "Close"}
+              >
+                <X size={18} />
+              </button>
+            </div>
+            <Warnings items={scanResult.warnings} />
+            <ColumnPreview
+              tableColumns={scanResult.table_columns ?? []}
+              columnStrategies={columnStrategies}
+              excludedPaths={excludedPaths}
+              disabled={running}
+              onChangeColumnStrategy={(key, strategy) =>
+                setColumnStrategies((prev) => ({ ...prev, [key]: strategy }))
+              }
+              onSyncSchemaStrategy={handleSyncSchemaStrategy}
+            />
+            <PreviewTable
+              scanResult={scanResult}
+              excludedPaths={excludedPaths}
+              disabled={running}
+              onToggleExclude={handleToggleExclude}
+            />
+            <div className="dialog-actions">
+              <button
+                className="tool-button primary"
+                onClick={() => setScopeOpen(false)}
+              >
+                {zh ? "完成核对" : "Done"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Native-style Settings Modal (opened via Cmd+, / Ctrl+, / Menu Bar / Gear Icon) */}
       {settingsOpen && (

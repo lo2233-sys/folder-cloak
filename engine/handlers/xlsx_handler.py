@@ -15,6 +15,7 @@ from openpyxl import load_workbook
 from engine.handlers import HandlerResult
 from engine.metadata import clear_xlsx_metadata
 from engine.protocol import TaskOptions
+from engine.table_profiler import cell_text
 from engine.rules import ReplacementEngine, merge_counts
 
 _EXCEL_FORBIDDEN_SHEET_CHARS = re.compile(r"[\\/?*\[\]:]")
@@ -259,7 +260,19 @@ def process_xlsx(
 
                         # 2c. Cell string value or formula
                         val = cell.value
-                        if not isinstance(val, str) or not val:
+                        if not isinstance(val, str):
+                            numeric = cell_text(val)
+                            if numeric:
+                                match = next((r for r in engine.rules if r.find == numeric), None)
+                                if match is not None:
+                                    merge_counts(result.hits, {match.find: 1})
+                                    if not dry_run and numeric != match.replace:
+                                        cell.value = match.replace
+                                        cell.data_type = "s"
+                                        cell.number_format = "@"
+                                        result.modified = True
+                            continue
+                        if not val:
                             continue
 
                         if val.startswith("="):

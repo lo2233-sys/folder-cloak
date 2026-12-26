@@ -23,12 +23,14 @@ from engine.protocol import (
     ReplacementRule,
     TaskConfig,
     TaskOptions,
+    default_output,
     emit_progress,
     emit_warning,
 )
 from engine.rules import ReplacementEngine, merge_counts
 from engine.scanner import (
     CLOAK_MAP_FILENAME,
+    SYSTEM_INDEX_FILES,
     _extract_document_text_for_auto_detect,
     _is_excluded,
     _rel_posix,
@@ -236,18 +238,31 @@ def _detect_preexisting_replacements(
 
 def apply_task(config: TaskConfig) -> dict[str, Any]:
     """Copy source_dir -> output_dir, sanitize documents, rename bottom-up, write sibling cloak_map.json."""
-    map_path = _validate_output_dir(config.source_dir, config.output_dir)
     if config.source_revision and config.source_revision != source_revision(config.source_dir):
         raise ValueError("原文件夹在扫描后发生变化，请重新扫描并核对后再生成副本。")
 
     # Ensure auto_detect works even when apply is invoked directly without a prior scan
     effective_rules, effective_table_strategies = _auto_enrich_config_if_needed(config)
 
+    engine = ReplacementEngine(effective_rules)
+    root_hits: dict[str, int] = {}
+    if config.source_dir.is_dir() and config.options.rename_dirs and config.automatic_suffix:
+        name, root_hits = engine.replace_name(config.source_dir.name)
+        if config.options.anonymous_mode:
+            name = config.options.anonymous_dir_prefix.rstrip("_") or "Dir"
+        if name != config.source_dir.name:
+            config.output_dir = default_output(
+                config.source_dir, _validate_single_entry_name(name or "Folder"), config.automatic_suffix
+            )
+    map_path = _validate_output_dir(config.source_dir, config.output_dir)
+
     # Safe: _validate_output_dir guarantees output_dir either doesn't exist or is completely empty
     if config.output_dir.exists():
         config.output_dir.rmdir()
 
     warnings_summary: list[dict[str, Any]] = []
+    if not config.automatic_suffix and engine.find_matches(config.output_dir.name):
+        warnings_summary.append({"code": "output_name_review", "message": "自选输出目录名中仍有替换词，请核对目录名后再分享。"})
     src_root = config.source_dir.resolve()
 
     def _safe_copy_ignore(dirpath: str, names: list[str]) -> set[str]:
@@ -256,7 +271,9 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
         for name in names:
             full = base / name
             rel = _rel_posix(full, src_root)
-            if full.is_symlink():
+            if name in SYSTEM_INDEX_FILES and full.is_file():
+                ignored.add(name)
+            elif full.is_symlink():
                 ignored.add(name)
                 warn = {
                     "code": "symlink_skipped",
@@ -284,7 +301,6 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
         shutil.copytree(config.source_dir, config.output_dir, ignore=_safe_copy_ignore)
     emit_progress("copy", 1, 1, path=str(config.output_dir), message="目录复制完成")
 
-    engine = ReplacementEngine(effective_rules)
     opts = config.options
     out_root = config.output_dir
 
@@ -482,6 +498,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
                     file_col_strategies,
                     consistent_code_maps,
                     whitelist=opts.whitelist,
+                    global_terms=existing_rule_finds,
                 )
                 table_cells_masked += masked_cnt
                 if masked_cnt > 0:
@@ -571,7 +588,7 @@ def apply_task(config: TaskConfig) -> dict[str, Any]:
 
     # Bottom-up (topdown=False) renaming of files and subdirectories
     rename_operations: list[dict[str, str]] = []
-    name_hits_total: dict[str, int] = {}
+    name_hits_total: dict[str, int] = dict(root_hits)
     file_counter = 0
     dir_counter = 0
 

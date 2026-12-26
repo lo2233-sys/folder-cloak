@@ -1,6 +1,6 @@
 [project]
 name = "folder-cloak-engine"
-version = "0.6.0"
+version = "0.7.0"
 description = "Cross-platform offline document and filename batch desensitization CLI engine for Folder Cloak"
 requires-python = ">=3.11"
 dependencies = [

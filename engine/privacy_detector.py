@@ -256,7 +256,7 @@ _RE_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.
 _RE_CN_ID = re.compile(r"(?<!\d)[1-8]\d{16}[\dXx](?!\d)")
 _RE_JP_PHONE = re.compile(r"(?<!\d)(?:\+?81[-\s]?)?0[789]0[-\s]?\d{4}[-\s]?\d{4}(?!\d)")
 _RE_KR_PHONE = re.compile(r"(?<!\d)(?:\+?82[-\s]?)?010[-\s]?\d{3,4}[-\s]?\d{4}(?!\d)")
-_RE_FR_PHONE = re.compile(r"(?<!\d)(?:\+33[-\s]?|0)[67](?:[-\s.]?\d{2}){4}(?!\d)")
+_RE_FR_PHONE = re.compile(r"(?<!\d)(?<!\d\.)(?:\+33[- ]?|0)[67](?:[- .\u00a0]?\d{2}){4}(?!\d|\.\d)")
 _RE_US_PHONE = re.compile(r"(?<!\d)(?:\+1[-\s]?)?(?:\(\d{3}\)|\d{3})[-\s.]\d{3}[-\s.]\d{4}(?!\d)")
 _RE_US_SSN = re.compile(r"(?<!\d)\d{3}-\d{2}-\d{4}(?!\d)")
 _RE_KR_RRN = re.compile(r"(?<!\d)\d{6}-[1-4]\d{6}(?!\d)")
@@ -331,16 +331,16 @@ _CN_OTHER_SUFFIXES = (
 _RE_CN_OTHER_COMPOUND = re.compile(
     rf"([A-Za-z0-9\u4e00-\u9fa5]{{1,10}}?)({_CN_OTHER_SUFFIXES})"
 )
-_RE_CN_PURE_STEM = re.compile(r"^[\u4e00-\u9fa5]{2,8}$")
+_RE_CN_PURE_STEM = re.compile(r"^[\u3400-\u9fff]{2,8}$")
 _RE_CN_OTHER_SHORT_SITE = re.compile(
-    r"(?<![A-Za-z0-9])([A-Za-z](?:\d{0,3})?(?:号)?(?:站|点|库|坝|厂|区)|\d{1,3}号(?:站|点|库|坝|厂|区|标段))"
+    r"(?<![A-Za-z0-9])([A-Z](?:\d{0,3})?(?:号)?(?:站|点|库|坝|厂|区)|\d{1,3}号(?:站|点|库|坝|厂|区|标段))"
 )
 _RE_EN_OTHER_CODE = re.compile(
-    r"(?<![A-Za-z0-9])(?:Station|Site|Point|Project|Plant|Facility|Depot|Terminal|Reservoir|Dam|Block|Zone|Sector|Unit|Lab|Port|Campus)\s+[A-Z0-9][A-Za-z0-9\-]{0,16}(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])(?:Station|Site|Point|Project|Plant|Facility|Depot|Terminal|Reservoir|Dam|Block|Zone|Sector|Unit|Lab|Port|Campus)[ ]+[A-Z0-9][A-Za-z0-9\-]{0,16}(?![A-Za-z0-9])"
 )
 _RE_EN_OTHER_STEM = re.compile(
-    r"(?<![A-Za-z0-9])([A-Z][A-Za-z0-9\-]{2,20}(?:\s+[A-Z][A-Za-z0-9\-]{2,16})??)\s+"
-    r"(?:Power\s+Plant|Nuclear\s+Plant|Hydro\s+Plant|Solar\s+Plant|Wind\s+Farm|Data\s+Center|Research\s+Center|Station|Substation|Plant|Refinery|Dam|Reservoir|Port|Terminal|Airport|Depot|Facility|Laboratory|Lab|Campus|Mine|Oilfield|Project)(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])([A-Z][A-Za-z0-9\-]{2,20}(?:[ ]+[A-Z][A-Za-z0-9\-]{2,16})??)[ ]+"
+    r"(?:Power[ ]+Plant|Nuclear[ ]+Plant|Hydro[ ]+Plant|Solar[ ]+Plant|Wind[ ]+Farm|Data[ ]+Center|Research[ ]+Center|Station|Substation|Plant|Refinery|Dam|Reservoir|Port|Terminal|Airport|Depot|Facility|Laboratory|Lab|Campus|Mine|Oilfield|Project)(?![A-Za-z0-9])"
 )
 _EN_OTHER_GENERIC_STEMS: frozenset[str] = frozenset({
     "national", "central", "main", "north", "south", "east", "west", "upper", "lower",
@@ -392,7 +392,7 @@ _CN_METRIC_SUFFIXES = (
     r"发电量|用电量|负荷|能耗|产量|销量|营收|利润|库存|吞吐量|产能|出货量)"
 )
 _RE_CN_OTHER_METRIC = re.compile(
-    rf"([\u4e00-\u9fa5]{{2,8}})[\s_\-（(]?({_CN_METRIC_SUFFIXES})"
+    rf"([\u4e00-\u9fa5]{{2,8}})[ _\-（(]?({_CN_METRIC_SUFFIXES})"
 )
 _CN_METRIC_GENERIC_STEMS: frozenset[str] = frozenset({
     "日均", "月均", "年均", "时均", "平均", "最大", "最小", "最高", "最低", "累计", "累积",
@@ -406,8 +406,8 @@ _CN_METRIC_GENERIC_STEMS: frozenset[str] = frozenset({
     "上游", "下游", "中游", "左岸", "右岸", "一期", "二期", "三期", "主要", "核心", "重点",
 })
 _RE_EN_OTHER_METRIC = re.compile(
-    r"(?<![A-Za-z0-9])([A-Z][A-Za-z0-9\-]{2,20})\s+"
-    r"(?:Rainfall|Precipitation|Water\s+Level|Discharge|Inflow|Outflow|Storage|Generation|Throughput|Production|Output|Sales|Revenue|Load)(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])([A-Z][A-Za-z0-9\-]{2,20})[ ]+"
+    r"(?:Rainfall|Precipitation|Water[ ]+Level|Discharge|Inflow|Outflow|Storage|Generation|Throughput|Production|Output|Sales|Revenue|Load)(?![A-Za-z0-9])"
 )
 _EN_METRIC_GENERIC_STEMS: frozenset[str] = _EN_OTHER_GENERIC_STEMS | frozenset({
     "total", "daily", "monthly", "annual", "hourly", "average", "mean", "max", "min",
@@ -426,10 +426,97 @@ _RE_KR_OTHER_METRIC = re.compile(
 _KR_METRIC_GENERIC_STEMS: frozenset[str] = _KR_OTHER_GENERIC_STEMS | frozenset({
     "최대", "최소", "평균", "누적", "시간", "관측", "예측", "계획", "실적", "현재", "정상", "합계", "일간", "월간", "연간",
 })
-_RE_CN_LEADING_FUNC = re.compile(
-    r"^(?:\d{2,4}年(?:\d{1,2}月)?(?:\d{1,2}日)?|位于|到达|来自|经过|通过|关于|针对|包括|涉及|新建|改建|扩建|建设|上述|以下|"
-    r"在|至|到|从|由|向|对|与|和|及|或|为|是|有|将|把|被|按|经|以|于|的|了|着|过|等|该|本|此|其|各|某)+"
+# An incidental substring before a suffix is not a name. Look for a field,
+# site code, proper-name compound, or a standalone metric heading.
+_CN_SITE_FIELDS = "站点名称|站名|测站名称|电站名称|水库名称|库名|点位名称|工程名称|项目名称|项目代号|内部代号"
+SITE_FIELD_NAMES = frozenset(_CN_SITE_FIELDS.split("|"))
+_CN_NAME_FIELD = re.compile(
+    rf"(?:{_CN_SITE_FIELDS})"
+    r"(?:[ ]*[：:=][ ]*|\t+)([\u4e00-\u9fff]{2,12})(?![\u4e00-\u9fff])"
 )
+_CN_LOCATION_PREFIX = re.compile(
+    r"^(?:位于|靠近|附近的|到达|来自|途经|经过|关于|针对|涉及|新建|改建|扩建|包括|和|与|及|在|到|从|由|至|对)?"
+    r"(?:\d{4}年(?:\d{1,2}月(?:\d{1,2}日)?)?)?"
+)
+_CN_PROSE = re.compile(
+    r"[的了着过在是有与及或于对把被将从由按等该本此各某不未已应须请如若则而但且也都就只最很]|"
+    r"时间|时段|年度|季度|当日|每日|月初|月末|年初|年末|历年|多年|本期|同期|每日|后续|达到|通过|"
+    r"动作|调节|泄洪|变化|控制|满足|超过|可能|实际|进行|运行|情况|目标|管理|统计|分析|小时|累计|"
+    r"需要|收集|结合|估计|预计|机组|理论|技术|各类|相应|根据|厂家|电网|单位|处理|水位|当期|"
+    r"径流|抽水蓄能|引水式|河床式|坝后式|水电|火力|燃煤|光伏|并网|离网|分散式|集中式|水源|"
+    r"分布式|中小型|小型|大型|中型|超高压|常规|蓄能|典型|统一|要求|通知|支持|调令|命令|执行|"
+    r"达标|各地|达到|要求|本地|地方|减少|改善|指定|经济|所属|统调|示范|试点|参照|出现|选择|"
+    r"任意|所有|全省|全区|当地|所在|重点|相关|总计|合计|参考|使用|整个|标准|分区|修建|有关|"
+    r"调配|最大|最小|警戒|下达|峰值|平均|阶段|装机|分配|取用|考核|常规|水量|用水|"
+    r"日常|指标|以上|以下|工作|安排|主要|设计|建设|水利|施工|预报|预测|计划|任务|要求|过程|"
+    r"对应|采用|使用|拟定|期间|设备|相关|增加|减少|计算|调整|数值|记录|安全|检查|调度|实施|工程师|"
+    r"重要|增设|现场|固定|设置|沿线|沿江各|联合|梯级|投产|新建|改造|配套|研究|专项|评估|研讨|"
+    r"技术|维护|安全|机房|卫星|部门|临时|信息化|基础设施|日均|专题|实验数据|大型|小型|待定|待填|未知|"
+    r"^(?:[一二三四五六七八九十百千万两多每数几]+[座处个项家类]|[主副备用]要|待建)"
+)
+_CN_MEASUREMENT = re.compile(
+    r"^(?:[年月日时周季各近原本前后总全]|平均|最大|最小|最高|最低|正常|参考|来水|洪水|"
+    r"下泄|入库|出库|蓄水|发电|坝前|坝下|放水|汛|水库|电站|多日|调峰|实时|瞬时|连续|累计|"
+    r"对应|校核|特征|相应|控制|当前|计划|多年|全网|报告|流域|新增|统计|同比|环比|坝上|坝下)|"
+    r"(?:量|总|初|末|后|前|日|月|年|时|次|期|均|率|值|数|年内|全年|水位|雨量|出力|流量|洪峰|洪|蓄|排|场|区间|全站|供|库|坝上|天气|"
+    r"坝前|坝下|入库|出库|站点|水库|水电|发电|泄流|累计|设计|装机|电站|保证|预测|合计|库区|流域|"
+    r"闸门|水口|进水口|进口|出口|尾水|溢洪道|渠道|库尾|坝顶|高低坝|闸口|流道|河道|通道|水闸|进出水|排水口)$"
+)
+_CN_HEADING_END = re.compile(
+    r"(?:[ \u3000]*[（(][^()\n（）]{1,14}[)）])?[ \u3000]*(?:$|[\t\n\r,，、;；。|:：/]|[\d])"
+)
+
+
+# A bare metric is ambiguous. Only infer a place from a geographic
+# name in an isolated table heading, never from a clause describing a change.
+_PLACE_ENDING = re.compile(
+    r"[江河湖溪涧谷海岛湾港滩塘沟泉池渡口岸渠峡坡岭峰山岗岩崖坝堰桥镇村庄城乡县市州亭关寺台浦洲滘井德门龙园林田坪寨淀洼营头堡旗墩集店郡巷道街坊路岔沙原川矿尾]$"
+)
+_FIELD_BOUNDARIES = re.compile(r"[\n\r\t|；;、，,。:：]")
+
+
+def _cn_candidate(match: re.Match[str], *, metric: bool = False) -> str | None:
+    text = match.string
+    raw, suffix = match.groups()
+    previous = text[match.start()-1] if match.start() else ""
+    # Do not silently take the final N characters of a long sentence.
+    continuation = raw.startswith(("和", "与", "及")) and bool(
+        _RE_CN_HAS_KNOWN_SUFFIX.search(text[max(0,match.start()-10):match.start()])
+    )
+    if previous.isalnum() and not continuation and not raw.startswith(("位于","来自","到达","途经","经过","关于","针对","涉及")):
+        return None
+    stem = _CN_LOCATION_PREFIX.sub("", raw, count=1)
+    full = stem + suffix
+    if stem in _CN_OTHER_GENERIC_STEMS:
+        if stem in {"上游","下游","左岸","右岸"} and suffix in {"监测点","观测点","测量点","控制点","采样点"}:
+            return full
+        return None
+    if not re.fullmatch(r"[\u3400-\u9fff]{2,5}",stem):
+        return None
+    if (full in _CN_OTHER_STOPWORDS or stem in _COMMON_CN_WORDS
+            or stem.startswith(_CN_OTHER_GENERIC_PREFIXES) or _CN_PROSE.search(stem)
+            or _RE_CN_HAS_KNOWN_SUFFIX.search(stem)):
+        return None
+    after = text[match.end():match.end()+32]
+    if metric:
+        if (_CN_MEASUREMENT.search(stem) or not _PLACE_ENDING.search(stem)
+                or not _CN_HEADING_END.match(after) or len(stem)>4):
+            return None
+        if previous and previous not in "\n\r\t|:：【[_":
+            return None
+    elif suffix in {"工程", "项目", "基地", "标段", "点位", "片区", "库区", "流域"} and not _PLACE_ENDING.search(stem):
+        return None
+    elif suffix in {"发电厂", "水电站", "电站", "风电场"} and after.startswith(("的","和","与","及")) and not _PLACE_ENDING.search(stem):
+        return None
+    elif previous and not _FIELD_BOUNDARIES.match(previous) and previous not in " _-【[（(" and stem == raw:
+        return None
+    elif not _CN_HEADING_END.match(after) and not re.match(
+        r"^(?:汛期|枯水期|观测表|日报|月报|年报|数据|水情|水文|站点|工程|项目|发布|通知|资料|统计表|调度表|记录表|[（(]|的|和|与|及)",after
+    ):
+        return None
+    return stem
+
+
 _CN_OTHER_STOPWORDS: frozenset[str] = frozenset({
     "重点", "特点", "优点", "缺点", "难点", "热点", "考点", "卖点", "亮点",
     "起点", "终点", "节点", "站点", "点位", "网站", "车站", "火车站", "高铁站",
@@ -492,7 +579,9 @@ class PrivacyDetector:
 
         def _add(etype: str, raw: str, country: str = "global", review_only: bool = False) -> None:
             val = raw.strip()
-            if not val or etype not in self.enabled_types or self._is_whitelisted(val):
+            # Tabs delimit independent cells. Never join table measurements
+            # into a phone number, identifier or other global replacement.
+            if not val or "\t" in val or etype not in self.enabled_types or self._is_whitelisted(val):
                 return
             key = (etype, val)
             if key in seen_spans:
@@ -600,42 +689,30 @@ class PrivacyDetector:
 
         # 8. Other (Opt-in: sites, monitoring points, facilities, projects, code names)
         if "other" in self.enabled_types:
+            for m in _CN_NAME_FIELD.finditer(text):
+                value = m[1]
+                core = re.sub(rf"{_CN_OTHER_SUFFIXES}$", "", value)
+                if "\t" in m[0] and text[m.end():].startswith("\t"):
+                    continue
+                if core and core not in _COMMON_CN_WORDS and not _CN_PROSE.search(core) and not core.startswith(_CN_OTHER_GENERIC_PREFIXES):
+                    _add("other", core, "CN")
             for m in _RE_CN_OTHER_COMPOUND.finditer(text):
-                stem = _RE_CN_LEADING_FUNC.sub("", m.group(1)).strip()
-                suffix = m.group(2)
-                if not stem:
-                    continue
-                full_cand = f"{stem}{suffix}"
-                if (
-                    full_cand in _CN_OTHER_STOPWORDS
-                    or stem in _CN_OTHER_STOPWORDS
-                    or (stem in _COMMON_CN_WORDS and stem not in _CN_OTHER_GENERIC_STEMS)
-                    or (len(stem) == 1 and not stem.isascii())
-                    or stem.endswith(("情况", "变化", "说明", "统计", "日常", "指标"))
-                    or (suffix == "工程" and text[m.end():].startswith("师"))
-                    or full_cand.startswith(_CN_OTHER_GENERIC_PREFIXES)
-                ):
-                    continue
-                # For proper Chinese names (e.g. '白鹤滩水文站', '白鹤滩雨量站'),
-                # extract the core root name ('白鹤滩') so one rule cleanly masks all
-                # station/facility variants while preserving '水文站'/'雨量站'.
-                if _RE_CN_PURE_STEM.match(stem) and stem not in _CN_OTHER_GENERIC_STEMS:
+                if stem := _cn_candidate(m):
                     _add("other", stem, "CN")
-                elif len(full_cand) >= 3:
-                    _add("other", full_cand, "CN")
             for m in _RE_CN_OTHER_SHORT_SITE.finditer(text):
                 cand = m.group(1).strip()
                 if cand and cand not in _CN_OTHER_STOPWORDS:
                     _add("other", cand, "CN")
             # English: short code names (e.g. 'Station D') & proper-name stems (e.g. 'Hoover' from 'Hoover Dam')
             for m in _RE_EN_OTHER_CODE.finditer(text):
-                _add("other", m.group(0), "global")
+                if m[0].split()[-1].lower() not in _COMMON_LATIN_WORDS:
+                    _add("other", m.group(0), "global")
             for m in _RE_EN_OTHER_STEM.finditer(text):
                 en_stem = m.group(1).strip()
                 words = [w.lower() for w in en_stem.split()]
                 if (
                     en_stem
-                    and not all(w in _EN_OTHER_GENERIC_STEMS for w in words)
+                    and not all(w in _COMMON_LATIN_WORDS for w in words)
                     and words[0] not in _EN_OTHER_GENERIC_STEMS
                 ):
                     _add("other", en_stem, "EN")
@@ -644,6 +721,7 @@ class PrivacyDetector:
                 jp_stem = m.group(1).strip()
                 if (
                     jp_stem
+                    and (not m[0].endswith("基地") or re.search(r"[\u3040-\u30ff]",m[0]))
                     and jp_stem not in _JP_OTHER_GENERIC_STEMS
                     and jp_stem not in _CN_OTHER_STOPWORDS
                 ):
@@ -664,24 +742,19 @@ class PrivacyDetector:
                     _add("other", fr_stem, "FR")
             # Cross-industry metric headers/cells (e.g. '白鹤滩雨量', '溪洛渡水位(mm)', 'Hoover Rainfall')
             for m in _RE_CN_OTHER_METRIC.finditer(text):
-                m_stem = _RE_CN_LEADING_FUNC.sub("", m.group(1)).strip()
-                if (
-                    _RE_CN_PURE_STEM.match(m_stem)
-                    and m_stem not in _COMMON_CN_WORDS
-                    and not _RE_CN_HAS_KNOWN_SUFFIX.search(m_stem)
-                    and not m_stem.endswith(("情况", "变化", "统计", "说明"))
-                    and m_stem not in _CN_OTHER_STOPWORDS
-                    and m_stem not in _CN_OTHER_GENERIC_STEMS
-                    and not m_stem.startswith(_CN_OTHER_GENERIC_PREFIXES)
-                ):
-                    _add("other", m_stem, "CN")
+                if stem := _cn_candidate(m, metric=True):
+                    _add("other", stem, "CN")
             for m in _RE_EN_OTHER_METRIC.finditer(text):
                 en_m = m.group(1).strip()
                 if en_m and en_m.lower() not in _EN_METRIC_GENERIC_STEMS:
                     _add("other", en_m, "EN")
             for m in _RE_JP_OTHER_METRIC.finditer(text):
-                jp_m = m.group(1).strip()
-                if jp_m and jp_m not in _JP_METRIC_GENERIC_STEMS and jp_m not in _COMMON_CN_WORDS and not _RE_CN_HAS_KNOWN_SUFFIX.search(jp_m) and not jp_m.endswith(("情况", "变化", "统计", "说明")):
+                # Pure Han headings shared with Chinese must pass the same
+                # boundaries. Otherwise a rejected clause is rediscovered as JP.
+                if not re.search(r"[\u3040-\u30ff発貯産売]", m[0]):
+                    continue
+                jp_m = m[1].strip()
+                if jp_m and jp_m not in _JP_METRIC_GENERIC_STEMS and jp_m not in _COMMON_CN_WORDS:
                     _add("other", jp_m, "JP")
             for m in _RE_KR_OTHER_METRIC.finditer(text):
                 kr_m = m.group(1).strip()

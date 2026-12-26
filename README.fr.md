@@ -21,6 +21,8 @@ Vous souhaitez envoyer des contrats, tableaux Excel ou dossiers complets à une 
 
 Déposez un fichier ou un dossier dans **Folder Cloak**. Vérifiez les résultats et modifiez les remplacements avant de créer la copie. Si vous choisissez un PDF, les autres fichiers du dossier restent hors du traitement.
 
+La page PDF originale apparaît à droite. Parcourez les occurrences dans les documents, les cellules et les noms de fichiers et dossiers. Vérifiez séparément les objets incorporés et les archives.
+
 ## Pourquoi est-ce sûr ?
 
 - **100% hors ligne** : Tout s'exécute localement sur votre Mac ou PC Windows. Aucune donnée n'est envoyée sur internet.

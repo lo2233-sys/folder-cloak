@@ -21,6 +21,8 @@ Need to share contracts, spreadsheets, or project folders with an **AI assistant
 
 Drop a file or folder into **Folder Cloak**. Review the detected terms, edit replacements and create a local copy. Selecting one PDF leaves its neighbouring files out of the scan and the copy.
 
+Review original PDF pages on the right. Step through every occurrence of a term, including filenames, folders and spreadsheet cells. A change in the left list applies to all participating files. Check embedded objects and archives separately.
+
 ## Why Is It Safe?
 
 - **100% Offline**: Everything runs locally on your Mac or Windows PC. Nothing is ever uploaded.

@@ -448,11 +448,15 @@ def test_safety_blocks_nonempty_output_dir_and_auto_increments_default(
     assert precious_file.exists()
     assert precious_file.read_text(encoding="utf-8") == "important user data"
 
-    # Omitting output_dir should auto-increment if <source>_masked already exists
+    # Auto-number the sanitized root without disturbing either previous output.
     first_default = sample_workspace.parent / f"{sample_workspace.name}_masked"
     first_default.mkdir(parents=True, exist_ok=True)
     (first_default / "keep.txt").write_text("keep", encoding="utf-8")
 
+    safe_base = sample_workspace.name.replace("星辰科技", "公司甲")
+    masked_default = sample_workspace.parent / f"{safe_base}_masked"
+    masked_default.mkdir()
+    (masked_default / "keep.txt").write_text("existing copy", encoding="utf-8")
     auto_cfg = tmp_path / "auto_task.json"
     auto_cfg.write_text(
         json.dumps(
@@ -467,8 +471,10 @@ def test_safety_blocks_nonempty_output_dir_and_auto_increments_default(
     rc2, events2, stderr2 = _run_cli("apply", "--config", str(auto_cfg))
     assert rc2 == 0, f"auto-increment apply failed: {stderr2}"
     res2 = next(e for e in events2 if e["type"] == "result")["data"]
-    assert Path(res2["output_dir"]).name == f"{sample_workspace.name}_masked_2"
-    assert (first_default / "keep.txt").exists()
+    assert Path(res2["output_dir"]).name == f"{safe_base}_masked_2"
+    assert "星辰科技" not in Path(res2["map_path"]).name
+    assert (first_default / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert (masked_default / "keep.txt").read_text(encoding="utf-8") == "existing copy"
 
 
 def test_text_formats_xlsm_and_legacy_doc_conversion(tmp_path: Path) -> None:

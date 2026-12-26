@@ -18,14 +18,15 @@ import hashlib
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from openpyxl import load_workbook
 from openpyxl.utils import get_column_letter
 
-from engine.contacts import chinese_phone_spans, contact_key, looks_like_name
+from engine.contacts import chinese_phone_spans, contact_key, has_given_name_signal, looks_like_name
 from engine.privacy_detector import (
     PrivacyDetector,
+    SITE_FIELD_NAMES,
     format_partial_mask,
     is_split_metric,
     verify_cn_id,
@@ -189,10 +190,15 @@ class ColumnProfile:
         }
 
 
-def _match_header_type(header_text: str) -> str | None:
+def _clean_header(header_text: str) -> str:
     cleaned = re.sub(r"[\s:：*]+$", "", header_text.strip().lower())
     cleaned = re.sub(r"(?<=[\u3400-\u9fff])\s+(?=[\u3400-\u9fff])", "", cleaned)
     cleaned = re.sub(r"\s*[(（](?:必填|选填|可选|required|optional)[)）]$", "", cleaned)
+    return cleaned
+
+
+def _match_header_type(header_text: str) -> str | None:
+    cleaned = _clean_header(header_text)
     if cleaned in _HEADERS:
         return _HEADERS[cleaned]
     for kind, pattern in (
@@ -246,16 +252,31 @@ def _infer_column_type_by_sampling(samples: list[str]) -> str | None:
 
     # One recurring ordinary noun cannot establish an unlabeled column of names.
     names = [v for v in samples if looks_like_name(v)]
-    if len(names) / n >= 0.9 and len(set(names)) >= 3 and len({v[0] for v in names}) >= 2:
+    if (len(names) / n >= 0.9 and len(set(names)) >= 3 and len({v[0] for v in names}) >= 2
+            and sum(map(has_given_name_signal, names)) >= n / 2):
         return "person"
 
     return None
+
+
+def _already_masked(value: str) -> bool:
+    return bool(re.fullmatch(r"[^\s*＊]{0,8}[*＊]+[^\s*＊]{0,8}", value))
 
 
 def _is_whitelisted_cell(val: str, whitelist_lower: set[str]) -> bool:
     if not whitelist_lower:
         return False
     return contact_key(val) in whitelist_lower
+
+
+def cell_text(value: Any) -> str:
+    """Read numeric contact values without matching fragments of measurements."""
+    if isinstance(value, str):
+        return "" if value.startswith("=") else value
+    if isinstance(value, int) or isinstance(value, float) and value.is_integer():
+        if 1_000_000 <= value < 10**19:
+            return str(int(value))
+    return ""
 
 
 def _is_row_empty(row: tuple[Any, ...]) -> bool:
@@ -286,6 +307,7 @@ def _flush_subtable_block(
     profiles: list[ColumnProfile],
     free_text_chunks: list[str],
     profiled_columns: set[int],
+    named_columns: dict[int,str],
 ) -> None:
     if not top_rows:
         return
@@ -336,6 +358,8 @@ def _flush_subtable_block(
 
     for col_idx, header_text in enumerate(headers_norm, start=1):
         samples = col_samples.get(col_idx, [])
+        if "other" in enabled_types and _clean_header(header_text) in SITE_FIELD_NAMES:
+            named_columns[col_idx] = _clean_header(header_text)
         detected_type = _match_header_type(header_text)
         source = "header"
 
@@ -343,7 +367,7 @@ def _flush_subtable_block(
             detected_type = _infer_column_type_by_sampling(samples)
             source = "sampling"
 
-        if detected_type == "org" and header_text.strip() == "单位":
+        if detected_type == "org" and _clean_header(header_text) == "单位":
             # 单位 commonly means units of measurement, not an employer.
             if not any(
                 re.search(r"公司|厂|局|部|集团|中心|院|银行|学校|大学|站|事务所|委员会", v)
@@ -367,9 +391,11 @@ def _flush_subtable_block(
         if detected_type is None:
             for row_idx, row in col_samples_by_row:
                 if col_idx <= len(row) and row_idx >= data_row_start:
-                    value = row[col_idx - 1]
-                    if isinstance(value, str) and value.strip() and not value.startswith("="):
+                    value = cell_text(row[col_idx - 1])
+                    if value.strip():
                         free_text_chunks.append(value.strip())
+                        if col_idx in named_columns:
+                            free_text_chunks.append(named_columns[col_idx]+"："+value.strip())
             # A split metric header is structural evidence; unrelated adjacent
             # cells must not be concatenated into a new name or number.
             for (_, upper), (_, lower) in zip(top_rows[:3], top_rows[1:4]):
@@ -381,7 +407,7 @@ def _flush_subtable_block(
             continue
 
         profiled_columns.add(col_idx)
-        if not samples or detected_type not in enabled_types:
+        if not samples or detected_type not in enabled_types or all(_already_masked(v) for v in samples):
             continue
 
         wl_lower = {contact_key(w) for w in (whitelist or []) if w.strip()}
@@ -389,7 +415,7 @@ def _flush_subtable_block(
             {
                 "original": s,
                 "masked": s
-                if _is_whitelisted_cell(s, wl_lower)
+                if _is_whitelisted_cell(s, wl_lower) or _already_masked(s)
                 else format_partial_mask(s, detected_type),
             }
             for s in samples[:3]
@@ -422,6 +448,7 @@ def profile_workbook(
     enabled_types: set[str],
     sample_rows: int = 80,
     whitelist: list[str] | None = None,
+    on_cell: Callable[[str, str, str], None] | None = None,
 ) -> tuple[list[ColumnProfile], list[str]]:
     """Stream-profile an entire Excel workbook using read_only=True.
 
@@ -433,11 +460,13 @@ def profile_workbook(
     profiles: list[ColumnProfile] = []
     free_text_chunks: list[str] = []
 
-    wb = load_workbook(filename=str(file_path), read_only=True, data_only=True)
+    wb = load_workbook(filename=str(file_path), read_only=True, data_only=False)
     try:
         for ws in wb.worksheets:
             if ws.title:
                 free_text_chunks.append(ws.title)
+                if on_cell:
+                    on_cell(ws.title, ws.title, "")
 
             top_rows: list[tuple[int, tuple[Any, ...]]] = []
             sampled_rows: list[tuple[int, tuple[Any, ...]]] = []
@@ -445,6 +474,7 @@ def profile_workbook(
             block_row_count = 0
 
             profiled_columns: set[int] = set()
+            named_columns: dict[int,str] = {}
             first_profile = len(profiles)
 
             def _profile() -> None:
@@ -460,6 +490,7 @@ def profile_workbook(
                     profiles=profiles,
                     free_text_chunks=free_text_chunks,
                     profiled_columns=profiled_columns,
+                    named_columns=named_columns,
                 )
 
             def _flush() -> None:
@@ -471,12 +502,18 @@ def profile_workbook(
                     profile.estimated_rows = block_end_row - profile.row_start + 1
                 first_profile = len(profiles)
                 profiled_columns.clear()
+                named_columns.clear()
                 top_rows.clear()
                 sampled_rows.clear()
                 block_end_row = 0
                 block_row_count = 0
 
             for row_idx, row in enumerate(ws.iter_rows(values_only=True), start=1):
+                if on_cell:
+                    for column, value in enumerate(row, 1):
+                        literal = cell_text(value)
+                        if literal.strip():
+                            on_cell(literal, ws.title, f"{get_column_letter(column)}{row_idx}")
                 if _is_row_empty(row):
                     if top_rows:
                         _flush()
@@ -491,13 +528,10 @@ def profile_workbook(
                     _profile()
                 if block_row_count >= sample_rows:
                     for index, value in enumerate(row, 1):
-                        if (
-                            index not in profiled_columns
-                            and isinstance(value, str)
-                            and value.strip()
-                            and not value.startswith("=")
-                        ):
-                            free_text_chunks.append(value.strip())
+                        if index not in profiled_columns and (literal := cell_text(value).strip()):
+                            free_text_chunks.append(literal)
+                            if index in named_columns:
+                                free_text_chunks.append(named_columns[index]+"："+literal)
                 if len(top_rows) < 5:
                     top_rows.append((row_idx, row))
                 if len(sampled_rows) < sample_rows:
@@ -518,6 +552,7 @@ def apply_workbook_column_strategies(
     consistent_code_maps: dict[str, dict[str, str]],
     on_batch_progress: Any | None = None,
     whitelist: list[str] | None = None,
+    global_terms: set[str] | None = None,
 ) -> tuple[int, list[dict[str, Any]]]:
     """Apply per-column strategies to a copied Excel workbook in output_dir.
 
@@ -571,9 +606,13 @@ def apply_workbook_column_strategies(
                         formula_skipped += 1
                         continue
 
-                    if _is_whitelisted_cell(s_val, wl_lower):
+                    if _is_whitelisted_cell(s_val, wl_lower) or (strategy == "partial_mask" and _already_masked(s_val)):
                         continue
 
+                    if (strategy == "partial_mask" and global_terms and cell_text(val).strip() in global_terms):
+                        # Leave the exact value for the global pass. A custom
+                        # alias must apply equally in documents and spreadsheets.
+                        continue
                     if strategy == "clear_column":
                         cell.value = ""
                         cell.number_format = "@"

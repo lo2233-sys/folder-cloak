@@ -245,7 +245,10 @@ fn handle_stdout_line(
         return;
     }
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-        let _ = app.emit(ENGINE_EVENT_NAME, &val);
+        // Results are returned directly to the caller. Never broadcast page images or source text.
+        if val.get("type").and_then(Value::as_str) != Some("result") {
+            let _ = app.emit(ENGINE_EVENT_NAME, &val);
+        }
         match val.get("type").and_then(Value::as_str) {
             Some("result") => {
                 *result_slot = Some(val.get("data").cloned().unwrap_or(val));
@@ -371,30 +374,31 @@ async fn execute_engine(app: AppHandle, cli_args: Vec<String>) -> Result<Value, 
     final_result.ok_or_else(|| "引擎执行结束但未返回 result 事件".to_string())
 }
 
-#[tauri::command]
-async fn run_engine_scan(app: AppHandle, config: Value) -> Result<Value, String> {
+async fn run_file_task(app: AppHandle, command: &str, config: Value) -> Result<Value, String> {
     let temp_path = write_temp_task_file(&config)?;
     let args = vec![
-        "scan".to_string(),
+        command.to_string(),
         "--config".to_string(),
         temp_path.to_string_lossy().to_string(),
     ];
     let res = execute_engine(app, args).await;
-    let _ = std::fs::remove_file(&temp_path);
+    let _ = std::fs::remove_file(temp_path);
     res
 }
 
 #[tauri::command]
+async fn run_engine_scan(app: AppHandle, config: Value) -> Result<Value, String> {
+    run_file_task(app, "scan", config).await
+}
+
+#[tauri::command]
+async fn run_engine_preview(app: AppHandle, config: Value) -> Result<Value, String> {
+    run_file_task(app, "preview", config).await
+}
+
+#[tauri::command]
 async fn run_engine_apply(app: AppHandle, config: Value) -> Result<Value, String> {
-    let temp_path = write_temp_task_file(&config)?;
-    let args = vec![
-        "apply".to_string(),
-        "--config".to_string(),
-        temp_path.to_string_lossy().to_string(),
-    ];
-    let res = execute_engine(app, args).await;
-    let _ = std::fs::remove_file(&temp_path);
-    res
+    run_file_task(app, "apply", config).await
 }
 
 #[tauri::command]
@@ -464,6 +468,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             run_engine_scan,
+            run_engine_preview,
             run_engine_apply,
             run_engine_restore,
             open_path_in_file_manager,

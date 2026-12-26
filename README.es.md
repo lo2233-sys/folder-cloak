@@ -21,6 +21,8 @@
 
 Arrastra un archivo o carpeta a **Folder Cloak**. Revisa los resultados y edita los reemplazos antes de crear la copia. Si eliges un único PDF, los demás archivos de la carpeta quedan fuera del proceso.
 
+La página original del PDF aparece a la derecha. Recorre las coincidencias en documentos, celdas y nombres de archivos o carpetas. Revisa aparte los objetos incrustados y los archivos comprimidos.
+
 ## ¿Por qué es seguro?
 
 - **100% sin conexión (Offline)**: Todo se procesa localmente en tu Mac o PC con Windows. Nada se sube a internet.

@@ -20,13 +20,13 @@ export const PRIVACY_TYPES: PrivacyEntityType[] = [
 const labels: Record<SupportedLocale, string[]> = {
   "zh-CN": [
     "姓名",
-    "手机和座机",
+    "电话",
     "证件号",
     "银行卡",
     "邮箱",
     "公司和机构",
     "地址",
-    "站点和项目代号",
+    "其他（站点、项目）",
   ],
   en: [
     "Names",
@@ -98,12 +98,17 @@ export function makeColumnKey(col: TableColumnProfile) {
 }
 
 export function needsReview(ent: DetectedEntityItem) {
-  return ent.review_only || ent.entity_type === "other";
+  return (
+    ent.manual_index === undefined &&
+    (ent.review_only || ent.entity_type === "other")
+  );
 }
 
 export function sourceLabel(loc: EntityLocation, zh: boolean) {
   const sources = {
-    name: zh ? "名称" : "Name",
+    name: zh ? "文件名" : "File name",
+    directory: zh ? "文件夹名" : "Folder name",
+    root: zh ? "根目录名" : "Root name",
     text: "",
     pdf: "",
     excel: "",
@@ -115,7 +120,9 @@ export function sourceLabel(loc: EntityLocation, zh: boolean) {
     attachment: zh ? "附件信息" : "Attachment",
   };
   return [
-    loc.path,
+    loc.path === "." ? "" : loc.path,
+    loc.sheet,
+    loc.cell,
     loc.page && (zh ? `第 ${loc.page} 页` : `p. ${loc.page}`),
     loc.source && sources[loc.source],
   ]

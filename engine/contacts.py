@@ -17,7 +17,7 @@ _SEP = r"(?:[ ]{0,3}[-·.][ ]{0,3}|[ \t]{1,5}|[ ]{0,3}\r?\n[ ]{0,3})?"
 _PREFIX = rf"(?:(?:\+?86|0086|\(\+?86\)){_SEP})?"
 _AREA = r"(?:10|2[0-57-9]|[3-9]\d{2})"
 _EXT = r"(?: *(?:转(?:分机)?|分机|#|ext\.?|- *分机?) *:? *\d{1,6}| *- *\d{1,5})?"
-_TEL = r"(?:(?:联\s*系|办公|工作|固定|移动|住宅|咨询|公司|家庭)?电\s*话|座机|固话|热线|传真|联系方式|手机(?:号码?)?|号码|Tel(?:ephone)?|Phone)"
+_TEL = r"(?:(?:联\s*系|办公|工作|固定|移动|住宅|咨询|公司|家庭)?电\s*话|座机|固话|热线|传真|联系方式|手机(?:号码?)?|电话号码?|Tel(?:ephone)?|Phone)"
 _MOBILE = rf"1 ?[3-9] ?\d{_SEP}\d(?: ?\d){{3}}{_SEP}\d(?: ?\d){{3}}"
 _LOCAL = rf"[1-9](?: ?\d){{2,3}}{_SEP}\d(?: ?\d){{3}}"
 # Require a trunk prefix or a country code for a landline without a label.
@@ -29,7 +29,7 @@ _CN_NUMBER = re.compile(
 )
 _LOCAL_NUMBER = re.compile(rf"{_TEL}\s*[:：]?\s*({_LOCAL}{_EXT})(?!\d)", re.I)
 _NUMBER_FIELD = re.compile(
-    r"(?:单号|编号|流水号|订单号?|发票号|合同号|序列号|工号|账号|证件号|卡号|代码|编码|订单编号|金额|数量|货款|预算|价格|合同价)(?:\([^)]{1,6}\))?\s*[:：=]?\s*$"
+    r"(?:单号|编号|流水号|订单号?|发票号码?|合同号|序列号|工号|账号|证件号码?|身份证号码?|卡号|代码|编码|订单编号|金额|数量|货款|预算|价格|合同价)(?:\([^)]{1,6}\))?\s*[:：=]?\s*$"
 )
 
 
@@ -97,7 +97,7 @@ _NAME_LABELS = tuple(
 经办人姓名 签字人姓名 发件人 收货人 收款人 客户代表 客户姓名 代表人 汇报人 填表人 制表人
 填报人 审核人 审批人 复核人 编制人 校核人 批准人 值班人 值班员 值班人员 项目经理 当事人
 记录人 报送人 编写人 证明人 被告人 原告 被告 主持人 参会人员 参会人 出席人员 参加人员
-参与人员 签署 申请者 填表 核对人 校对人 校对 请联系 请咨询 参会名单 成员 组长 副组长 作者
+参与人员 签署 申请者 绘图人 制图人 制表者 制图者 检查人 验收人 填表 核对人 校对人 校对 请联系 请咨询 参会名单 成员 组长 副组长 作者
 主编 编制 审核 复核 批准 制表 校核 签发 拟稿 甲方代表 乙方代表 聯絡人 聯繫人 負責人
 """.split()
 )
@@ -106,10 +106,10 @@ _TITLE = r"(?:先生|女士|同志|老师|经理|主任|工程师|教授|律师|
 _NAME_TOKEN = rf"{_HAN}(?:[ ]{{0,3}}{_HAN}){{1,3}}?"
 _END_FIELD = rf"(?!{_HAN}|[ ]{{1,3}}{_HAN}(?!{_HAN}))|(?={_TEL}|邮箱|身份证|性别|年龄|职务|单位|部门|地址|邮编|微信|联系|工作单位|证件|核实|确认|办理|负责|处理|协助|咨询|参加|沟通|等人|{_TITLE}|{_LABEL})"
 _LABELED = re.compile(
-    rf"(?:{_LABEL})(?:[（(]?签(?:字|名)[)）]?)?[ ]*(?:[:=﹕]|为|是)?[ \t]*(?:\r?\n[ \t]*)?"
+    rf"(?P<label>{_LABEL})(?:[（(]?签(?:字|名)[)）]?)?[ ]*(?:[:=﹕]|为|是)?[ \t]*(?:\r?\n[ \t]*)?"
     rf"(?!(?:{_LABEL})[ :])(?P<name>{_NAME_TOKEN})(?:{_END_FIELD})"
 )
-_MORE_NAME = re.compile(rf"[ ]*(?:[、,，/]|和|及|与)[ ]*({_NAME_TOKEN})(?:{_END_FIELD})")
+_MORE_NAME = re.compile(rf"(?:[ ]*[、,，/和及与][ ]*|[ ]+)({_NAME_TOKEN})(?:{_END_FIELD})")
 _BEFORE_PHONE = re.compile(
     rf"(?<!{_HAN})({_NAME_TOKEN})(?:{_TITLE})?(?:[ \t,，|]+[男女])?[ \t,，、;；|:（(_-]*"
     rf"(?:{_TEL}[ \t:（(]*)?(?:\r?\n[ \t]*)?$",
@@ -144,6 +144,7 @@ _NOT_NAMES = re.compile(
     r"身份证号|说明|签字|签名|盖章|签章|日期|时间|见附件|见下表|见上表|同上|同下|详见|另附|"
     r"待.*|未.*|请.*|不.*|暂.*|填写.*|无|匿名|保密|空白|测试|测试人员|示例|未知|无数据|"
     r"[及与和栏].*|信息|电子|甲方|乙方|.*[部处科室组姓]|无.*|同.*|签名栏|职工|临时工|编写|民族|性别|地址|手机|邮箱|"
+    r"全体|全员|集体|简介|简况|概况|一览|组成|方案|成果|同意|职责|分工|任务|全体成员|具体|组织|领导|所在|单位|有关|会同|职员|"
     r"张力|华东|华北|华中|华南|明天|周[一二三四五六日天]|星期.|单位|项目|公司|"
     r"材料|文件|资料|系统|网络|工程|建设|设计|施工|合同|管理|公司名称|客户名称|所属单位|"
     r"统一|固定|移动|公共|联系|正常|一般|其他|高温|高压|高程|周末|周一|星期|年度|本月|"
@@ -160,6 +161,17 @@ def looks_like_name(value: str, *, labeled: bool = False) -> bool:
     if s.startswith(_DOUBLE):
         return len(s) >= 3
     return len(s) <= 3 and (s[0] in _SURNAMES or labeled)
+
+
+def has_given_name_signal(value: str) -> bool:
+    return value.startswith(_DOUBLE) or any(c in _GIVEN for c in value[1:])
+
+
+# These words are also common actions in prose. Require a field separator
+# before using them to extract a value, unlike an unambiguous label like 姓名.
+_ACTION_LABELS = frozenset(
+    "签字 签名 签署 成员 编制 审核 复核 批准 制表 校核 签发 核对 校对 填表 拟稿".split()
+)
 
 
 def chinese_names(
@@ -184,9 +196,13 @@ def chinese_names(
 
     for m in _LABELED.finditer(folded):
         start, end = m.span("name")
-        if not looks_like_name(text[start:end], labeled=True):
+        label = re.sub(r"\s+", "", m["label"])
+        separator = folded[m.end("label") : start]
+        if label in _ACTION_LABELS and not separator:
             continue
-        explicit = ":" in folded[m.start() : start]
+        explicit = ":" in separator
+        if not looks_like_name(text[start:end], labeled=explicit):
+            continue
         yield from candidate(start, end, explicit=explicit)
         while more := _MORE_NAME.match(folded, end):
             start, end = more.span(1)
@@ -203,16 +219,27 @@ def chinese_names(
         if m:
             yield from candidate(*m.span(1))
     for m in _PROSE.finditer(folded):
-        yield from candidate(*m.span(1))
+        if (
+            m.start() < m.start(1)
+            or has_given_name_signal(m[1])
+            or re.match(_TITLE, folded[m.end() : m.end() + 5])
+        ):
+            yield from candidate(*m.span(1))
 
-    # Require a sequence of plausible names, not an arbitrary short noun.
+    # An isolated roster may be worth showing. Lists embedded in prose are
+    # usually enumerations of ordinary nouns, especially technical vocabulary.
     for m in re.finditer(
-        rf"(?<!{_HAN}){_HAN}{{2,4}}(?:(?:[、，,和与及]| +){_HAN}{{2,4}})+(?!{_HAN})", folded
+        rf"(?:^|[\n\t])[ ]*({_HAN}{{2,4}}(?:(?:[、，,和与及]| +){_HAN}{{2,4}})+)[ ]*(?=[\n\t]|$)",
+        folded,
     ):
-        names = list(re.finditer(r"[^\s、，,和与及]+", m[0]))
-        if len(names) >= 2 and all(looks_like_name(n[0]) for n in names):
+        names = list(re.finditer(r"[^\s、，,和与及]+", m[1]))
+        if (
+            len(names) >= 2
+            and all(looks_like_name(n[0]) for n in names)
+            and any(has_given_name_signal(n[0]) for n in names)
+        ):
             for n in names:
-                yield from candidate(m.start() + n.start(), m.start() + n.end(), weak=True)
+                yield from candidate(m.start(1) + n.start(), m.start(1) + n.end(), weak=True)
 
     # A name column is meaningful even if the phone is two columns away.
     # Two spaces separate columns, one may be letter spacing inside a name.

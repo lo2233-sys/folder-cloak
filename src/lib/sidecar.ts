@@ -4,6 +4,8 @@ import { open } from "@tauri-apps/plugin-dialog";
 import type {
   ApplyResult,
   EngineEvent,
+  PagePreview,
+  EntityLocation,
   RestoreResult,
   ScanResult,
   TaskConfigPayload,
@@ -30,7 +32,9 @@ export async function subscribeEngineEvents(
 
 export async function pickFolder(title = "选择文件夹"): Promise<string | null> {
   if (!isTauriRuntime()) {
-    throw new Error("当前为浏览器预览模式，请通过 `npm run tauri dev` 在桌面窗口中调用系统文件选择器。");
+    throw new Error(
+      "当前为浏览器预览模式，请通过 `npm run tauri dev` 在桌面窗口中调用系统文件选择器。",
+    );
   }
   const selected = await open({
     title,
@@ -48,7 +52,9 @@ export async function pickSourceFile(title: string): Promise<string | null> {
 
 export async function pickMapFile(): Promise<string | null> {
   if (!isTauriRuntime()) {
-    throw new Error("当前为浏览器预览模式，请通过 `npm run tauri dev` 在桌面窗口中调用系统文件选择器。");
+    throw new Error(
+      "当前为浏览器预览模式，请通过 `npm run tauri dev` 在桌面窗口中调用系统文件选择器。",
+    );
   }
   const selected = await open({
     title: "选择 cloak_map.json 映射表",
@@ -63,7 +69,9 @@ export async function runEngineScan(
   config: TaskConfigPayload,
 ): Promise<ScanResult> {
   if (!isTauriRuntime()) {
-    throw new Error("请在 Tauri 桌面环境中运行扫描任务（`npm run tauri dev`）。");
+    throw new Error(
+      "请在 Tauri 桌面环境中运行扫描任务（`npm run tauri dev`）。",
+    );
   }
   return invoke<ScanResult>("run_engine_scan", { config });
 }
@@ -72,7 +80,9 @@ export async function runEngineApply(
   config: TaskConfigPayload,
 ): Promise<ApplyResult> {
   if (!isTauriRuntime()) {
-    throw new Error("请在 Tauri 桌面环境中执行脱敏任务（`npm run tauri dev`）。");
+    throw new Error(
+      "请在 Tauri 桌面环境中执行脱敏任务（`npm run tauri dev`）。",
+    );
   }
   return invoke<ApplyResult>("run_engine_apply", { config });
 }
@@ -83,7 +93,9 @@ export async function runEngineRestore(
   restoreContent = true,
 ): Promise<RestoreResult> {
   if (!isTauriRuntime()) {
-    throw new Error("请在 Tauri 桌面环境中执行还原任务（`npm run tauri dev`）。");
+    throw new Error(
+      "请在 Tauri 桌面环境中执行还原任务（`npm run tauri dev`）。",
+    );
   }
   return invoke<RestoreResult>("run_engine_restore", {
     mapPath,
@@ -115,4 +127,17 @@ export async function syncNativeMenuLanguage(locale: string): Promise<void> {
   } catch {
     // Ignore on platforms without menu bar support
   }
+}
+
+export function readPage(
+  source: string,
+  path: string,
+  page: number,
+  targets: (Pick<EntityLocation, "offset" | "match" | "source"> & {
+    id: string;
+  })[],
+) {
+  return invoke<PagePreview>("run_engine_preview", {
+    config: { source_dir: source, path, page, targets },
+  });
 }
