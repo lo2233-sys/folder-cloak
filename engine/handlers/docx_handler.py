@@ -318,10 +318,10 @@ def process_docx(
     if not dry_run:
         if options.clear_metadata:
             meta_changed = clear_docx_metadata(doc)
-            result.metadata_cleared = True
+            result.metadata_cleared = meta_changed
             if meta_changed:
                 result.modified = True
-        if result.modified or result.metadata_cleared:
+        if result.modified:
             doc.save(str(file_path))
 
     return result

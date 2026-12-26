@@ -272,10 +272,10 @@ def process_pptx(
     if not dry_run:
         if options.clear_metadata:
             meta_changed = clear_pptx_metadata(prs)
-            result.metadata_cleared = True
+            result.metadata_cleared = meta_changed
             if meta_changed:
                 result.modified = True
-        if result.modified or result.metadata_cleared:
+        if result.modified:
             prs.save(str(file_path))
 
     # Post-pass: redact embedded chart workbooks (ppt/embeddings/*.xlsx) and warn on other embeddings

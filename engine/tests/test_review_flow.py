@@ -504,3 +504,38 @@ def test_many_locations_and_numeric_phone_are_counted_and_masked_once(tmp_path):
     assert output.active["A3011"].value == "联系人A"
     assert output.active["B3011"].value == "电话甲"
     output.close()
+
+
+def test_clean_office_chart_and_pdf_are_byte_identical_without_replacements(tmp_path):
+    from openpyxl.chart import LineChart, Reference
+
+    src = tmp_path / "source"
+    src.mkdir()
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["月份", "值"])
+    sheet.append(["六月", 10])
+    sheet.append(["七月", 12])
+    chart = LineChart()
+    chart.title = "公开记录"
+    chart.add_data(Reference(sheet, min_col=2, min_row=1, max_row=3), titles_from_data=True)
+    sheet.add_chart(chart, "E1")
+    book.properties.creator = ""
+    book.properties.lastModifiedBy = None
+    book.save(src / "图表.xlsx")
+    book.close()
+    with fitz.open() as document:
+        _write(document.new_page(), 55, 70, "本页为没有个人信息的公开记录。")
+        document.save(src / "空白元数据.pdf")
+    texts = Document()
+    texts.add_paragraph("无需改动记录")
+    for k in ("author", "comments", "last_modified_by", "title", "subject"):
+        setattr(texts.core_properties, k, "")
+    texts.save(src / "说明.docx")
+    config = TaskConfig.from_dict(
+        {"source_dir": str(src), "rules": [{"find": "不存在的替换词", "replace": "示例"}]}
+    )
+    result = apply_task(config)
+    assert _hashes(src) == _hashes(config.output_dir)
+    assert result["stats"]["files_modified"] == 0
+    assert result["stats"]["metadata_cleared"] == 0

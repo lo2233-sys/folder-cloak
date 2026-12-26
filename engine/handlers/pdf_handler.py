@@ -428,11 +428,11 @@ def process_pdf(
         if not dry_run:
             if options.clear_metadata:
                 meta_changed = clear_pdf_metadata(doc)
-                result.metadata_cleared = True
+                result.metadata_cleared = meta_changed
                 if meta_changed:
                     result.modified = True
 
-            if result.modified or result.metadata_cleared:
+            if result.modified:
                 # Save to a temporary file in the same directory and atomically replace,
                 # using garbage=4 & clean=True so redacted text/image objects are purged completely.
                 fd, tmp_name = tempfile.mkstemp(

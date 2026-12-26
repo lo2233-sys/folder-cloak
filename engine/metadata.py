@@ -82,7 +82,7 @@ def clear_pptx_metadata(prs: Any) -> bool:
 def clear_pdf_metadata(doc: Any) -> bool:
     """Clear standard Info dictionary and XMP XML metadata on a PyMuPDF Document."""
     existing = doc.metadata or {}
-    had_info = any(bool(v) for v in existing.values())
+    had_info = any(v for k, v in existing.items() if k not in {"format", "encryption"})
     doc.set_metadata(
         {
             "author": "",
