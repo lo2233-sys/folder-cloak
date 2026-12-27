@@ -63,9 +63,7 @@ jobs:
         timeout-minutes: 12
         env:
           PYTHONUTF8: "1"
-        run: |
-          python -m pip install playwright==1.58.0
-          python -m scripts.verify_windows_installers
+        run: python -m scripts.verify_windows_installers
 
       - name: Upload Windows installers (.msi / .exe)
         uses: actions/upload-artifact@v4

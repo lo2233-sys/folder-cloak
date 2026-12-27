@@ -4,17 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-import socket
 import subprocess
 import sys
 import tempfile
-import time
 from hashlib import sha256
 from pathlib import Path
-from urllib.request import ProxyHandler, build_opener
 
 import pymupdf
-from playwright.sync_api import sync_playwright
 
 from engine.tests.test_review_flow import make_sample_folder
 from scripts.verify_installed import fingerprint, matches_windows_build, verify
@@ -54,90 +50,37 @@ def find_program(expected: Path, kind: str) -> Path:
 
 
 def exercise_desktop(program: Path, work: Path) -> None:
-    # Only this test process uses an ephemeral local WebView2 debugging port
-    # and a fresh user profile. The shipped executable needs no test hooks.
+    # Automate only the actual installed window, without a debugging listener.
     src = make_sample_folder(work)
     pdf = next(src.rglob("*.pdf"))
     baseline = fingerprint(src)
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        port = listener.getsockname()[1]
-    address = f"http://127.0.0.1:{port}"
     env = os.environ.copy()
     env.pop("FOLDER_CLOAK_DEV_PYTHON", None)
     env["WEBVIEW2_USER_DATA_FOLDER"] = str(work / "webview")
-    env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--remote-debugging-port={port}"
+    env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = "--force-renderer-accessibility"
     app = subprocess.Popen([str(program)], cwd=work, env=env)
     try:
-        # Wait for WebView2 itself, not an assumed URL or target type in
-        # /json/list. Confirm the product through its rendered UI instead.
-        http = build_opener(ProxyHandler({}))
-        deadline = time.monotonic() + 60
-        problem = None
-        while time.monotonic() < deadline:
-            if app.poll() is not None:
-                raise RuntimeError(f"Installed app exited at startup: {app.returncode}")
-            try:
-                with http.open(address + "/json/version", timeout=2) as response:
-                    info = json.load(response)
-                if info.get("webSocketDebuggerUrl"):
-                    print(f"WebView2 available: {info.get('Browser')}", flush=True)
-                    break
-            except OSError as exc:
-                problem = exc
-            time.sleep(0.5)
-        else:
-            raise RuntimeError(f"No WebView2 endpoint for installed app: {problem}")
-
-        with sync_playwright() as pw:
-            browser = pw.chromium.connect_over_cdp(info["webSocketDebuggerUrl"], timeout=20000)
-            context = browser.contexts[0]
-            page = context.pages[0] if context.pages else context.wait_for_event("page", timeout=30000)
-            print(f"Initial desktop target: {page.url}", flush=True)
-            page.locator(".app-header .brand", has_text="Folder Cloak").wait_for(timeout=30000)
-            page.set_default_timeout(90000)
-            page.on("pageerror", lambda error: print(f"WebView2 error: {error}", flush=True))
-            print(f"Desktop page loaded: {page.url}", flush=True)
-            page.locator(".paste-path summary").click()
-            page.locator(".paste-path input").fill(str(pdf))
-            page.locator(".bottom-dock .primary").click()
-            page.locator(".term-list, .error-line").first.wait_for()
-            if page.locator(".error-line").count():
-                raise RuntimeError(page.locator(".error-line").inner_text())
-            row = page.locator(".term-row").filter(
-                has=page.get_by_role("checkbox", name="周小雨", exact=True)
-            )
-            row.locator(".term-name").click()
-            page.locator(".page-mark").first.wait_for()
-            row.locator(".edit-field input").fill("联系人甲")
-            page.get_by_role("checkbox", name="郑文博", exact=True).uncheck()
-            page.locator(".bottom-dock .primary").click()
-            page.locator(".result-path, .error-line").first.wait_for()
-            if page.locator(".error-line").count():
-                raise RuntimeError(page.locator(".error-line").inner_text())
-            print("Installed UI: scan, PDF highlight, edited replacement and export passed", flush=True)
-            browser.close()
+        subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-File",
+                str(Path(__file__).with_name("verify_windows_ui.ps1").resolve()),
+                "-AppProcess",
+                str(app.pid),
+                "-Document",
+                str(pdf),
+            ],
+            check=True,
+            timeout=220,
+        )
         with pymupdf.open(pdf.parent / "File_masked" / pdf.name) as output:
             text = output[0].get_text()
             assert "联系人甲" in text and "周小雨" not in text
             assert "郑文博" in text and "13800138000" not in text
         assert all((src / p).is_file() and digest(src / p) == h.hex() for p, h in baseline.items())
         print("Verified desktop output, unchecked name and untouched originals", flush=True)
-    except Exception:
-        print(f"Desktop process exit code: {app.poll()}", flush=True)
-        subprocess.run(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                f"Get-Process -Id {app.pid} | Format-List Id,MainWindowTitle,Responding; "
-                f"Get-CimInstance Win32_Process -Filter 'ParentProcessId={app.pid}' | Select-Object Name,ProcessId; "
-                'Get-ChildItem "${env:ProgramFiles(x86)}\\Microsoft\\EdgeWebView\\Application" -ErrorAction SilentlyContinue | Select-Object Name',
-            ],
-            timeout=15,
-        )
-        raise
     finally:
         if app.poll() is None:
             app.terminate()
