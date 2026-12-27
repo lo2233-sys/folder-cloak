@@ -208,7 +208,7 @@ export function EntityReview({
             const key = makeEntityKey(ent);
             const picked = selected.has(key);
             const custom = masks[key] !== undefined;
-            const value = ent.value.replace(/\s*\n\s*/g, " ");
+            const value = ent.value.replace(/\s*[\r\n]\s*/g, " ");
             const loc = ent.locations[0];
             const category = label(
               ent.manual_index === undefined ? ent.entity_type : "manual",

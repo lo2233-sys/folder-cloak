@@ -395,3 +395,37 @@ def test_name_only_scope_and_variant_whitelist(tmp_path):
     assert not _values(
         "姓 名：张 三 电话：＋８６ １３８ ００１３ ８０００", whitelist=["张三", "13800138000"]
     )
+
+
+@pytest.mark.parametrize("eol", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
+def test_contact_rows_keep_original_line_breaks_and_offsets(tmp_path, eol):
+    src = tmp_path / "资料"
+    src.mkdir()
+    path = src / "联络记录.txt"
+    original = eol.join(
+        [
+            "项目计划  具体要求",
+            "王小红 李四 陈静",
+            "合同条款 设备运行",
+            "签发人：",
+            "欧阳明月",
+            "联系电话：138 0013",
+            "8000",
+            "陈志远",
+        ]
+    )
+    path.write_bytes(original.encode("utf-8"))
+    scan = scan_directory(_config(src), quiet=True)
+    entities = {e["value"]: e for e in scan["detected_entities"]}
+    expected_phone = f"138 0013{eol}8000"
+    assert set(entities) == {"王小红", "李四", "陈静", "欧阳明月", "陈志远", expected_phone}
+    for value, item in entities.items():
+        loc = item["locations"][0]
+        assert original[loc["offset"] : loc["offset"] + len(value)] == value
+        assert item["review_only"] == (value not in {"欧阳明月", expected_phone})
+
+    cfg = _config(src)
+    apply_task(cfg)
+    expected = original.replace("欧阳明月", "欧**月").replace(expected_phone, "138****8000")
+    assert (cfg.output_dir / path.name).read_bytes() == expected.encode("utf-8")
+    assert path.read_bytes() == original.encode("utf-8")

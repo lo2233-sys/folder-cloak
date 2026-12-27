@@ -13,7 +13,9 @@ _FOLD = str.maketrans(
 )
 _HAN = r"[\u3400-\u9fff]"
 _GAP = r"[ \t]{0,3}"
-_SEP = r"(?:[ ]{0,3}[-·.][ ]{0,3}|[ \t]{1,5}|[ ]{0,3}\r?\n[ ]{0,3})?"
+# Match line breaks in place. Normalizing CRLF to LF would shift review offsets.
+_EOL = r"(?:\r\n?|\n)"
+_SEP = rf"(?:[ ]{{0,3}}[-·.][ ]{{0,3}}|[ \t]{{1,5}}|[ ]{{0,3}}{_EOL}[ ]{{0,3}})?"
 _PREFIX = rf"(?:(?:\+?86|0086|\(\+?86\)){_SEP})?"
 _AREA = r"(?:10|2[0-57-9]|[3-9]\d{2})"
 _EXT = r"(?: *(?:转(?:分机)?|分机|#|ext\.?|- *分机?) *:? *\d{1,6}| *- *\d{1,5})?"
@@ -60,7 +62,7 @@ def chinese_phone_spans(text: str, *, ocr: bool = False) -> list[tuple[int, int]
                 continue
         if _NUMBER_FIELD.search(folded[max(0, m.start() - 20) : m.start()]):
             continue
-        if m.group().count("\n") > 2:
+        if len(m.group().splitlines()) > 3:
             continue
         spans.append(m.span())
     local = [m.span(1) for m in _LOCAL_NUMBER.finditer(folded) if not overlaps_phone(spans, *m.span(1))]
@@ -106,13 +108,13 @@ _TITLE = r"(?:先生|女士|同志|老师|经理|主任|工程师|教授|律师|
 _NAME_TOKEN = rf"{_HAN}(?:[ ]{{0,3}}{_HAN}){{1,3}}?"
 _END_FIELD = rf"(?!{_HAN}|[ ]{{1,3}}{_HAN}(?!{_HAN}))|(?={_TEL}|邮箱|身份证|性别|年龄|职务|单位|部门|地址|邮编|微信|联系|工作单位|证件|核实|确认|办理|负责|处理|协助|咨询|参加|沟通|等人|{_TITLE}|{_LABEL})"
 _LABELED = re.compile(
-    rf"(?P<label>{_LABEL})(?:[（(]?签(?:字|名)[)）]?)?[ ]*(?:[:=﹕]|为|是)?[ \t]*(?:\r?\n[ \t]*)?"
+    rf"(?P<label>{_LABEL})(?:[（(]?签(?:字|名)[)）]?)?[ ]*(?:[:=﹕]|为|是)?[ \t]*(?:{_EOL}[ \t]*)?"
     rf"(?!(?:{_LABEL})[ :])(?P<name>{_NAME_TOKEN})(?:{_END_FIELD})"
 )
 _MORE_NAME = re.compile(rf"(?:[ ]*[、,，/和及与][ ]*|[ ]+)({_NAME_TOKEN})(?:{_END_FIELD})")
 _BEFORE_PHONE = re.compile(
     rf"(?<!{_HAN})({_NAME_TOKEN})(?:{_TITLE})?(?:[ \t,，|]+[男女])?[ \t,，、;；|:（(_-]*"
-    rf"(?:{_TEL}[ \t:（(]*)?(?:\r?\n[ \t]*)?$",
+    rf"(?:{_TEL}[ \t:（(]*)?(?:{_EOL}[ \t]*)?$",
     re.I,
 )
 _AFTER_PHONE = re.compile(rf"[ \t,，、;；|()（）_-]+({_NAME_TOKEN})(?:{_END_FIELD})")
@@ -137,7 +139,7 @@ _AMBIGUOUS = frozenset(
 阳光 高山 高峰 高新 黄山 黄河
 """.split()
 )
-_STANDALONE = re.compile(rf"(?m)^[ \t]*(?:\d{{1,3}}[、. \t]+)?({_NAME_TOKEN})[ \t]*\r?$")
+_STANDALONE = re.compile(rf"(?:^|[\r\n])[ \t]*(?:\d{{1,3}}[、. \t]+)?({_NAME_TOKEN})[ \t]*(?=[\r\n]|$)")
 _NOT_NAMES = re.compile(
     r"^(?:办公室|项目部|值班室|工作组|岗位|职务|性别|年龄|序号|职称|总工程师|负责人|联系人|经办人|工程师|总经理|总工|技术员|管理员|"
     r"工作人员|相关人员|其他人员|领导|个人|本人|单位|公司|部门|姓名|电话|联系方式|手机号码?|"
@@ -229,7 +231,7 @@ def chinese_names(
     # An isolated roster may be worth showing. Lists embedded in prose are
     # usually enumerations of ordinary nouns, especially technical vocabulary.
     for m in re.finditer(
-        rf"(?:^|[\n\t])[ ]*({_HAN}{{2,4}}(?:(?:[、，,和与及]| +){_HAN}{{2,4}})+)[ ]*(?=[\n\t]|$)",
+        rf"(?:^|[\r\n\t])[ ]*({_HAN}{{2,4}}(?:(?:[、，,和与及]| +){_HAN}{{2,4}})+)[ ]*(?=[\r\n\t]|$)",
         folded,
     ):
         names = list(re.finditer(r"[^\s、，,和与及]+", m[1]))
