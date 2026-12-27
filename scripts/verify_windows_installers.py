@@ -11,7 +11,7 @@ import tempfile
 import time
 from hashlib import sha256
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.request import ProxyHandler, build_opener
 
 import pymupdf
 from playwright.sync_api import sync_playwright
@@ -66,33 +66,35 @@ def exercise_desktop(program: Path, work: Path) -> None:
     env = os.environ.copy()
     env.pop("FOLDER_CLOAK_DEV_PYTHON", None)
     env["WEBVIEW2_USER_DATA_FOLDER"] = str(work / "webview")
-    env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = (
-        f"--remote-debugging-port={port} --remote-debugging-address=127.0.0.1 --disable-gpu"
-    )
+    env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--remote-debugging-port={port}"
     app = subprocess.Popen([str(program)], cwd=work, env=env)
     try:
+        # Wait for WebView2 itself, not an assumed URL or target type in
+        # /json/list. Confirm the product through its rendered UI instead.
+        http = build_opener(ProxyHandler({}))
         deadline = time.monotonic() + 60
+        problem = None
         while time.monotonic() < deadline:
             if app.poll() is not None:
                 raise RuntimeError(f"Installed app exited at startup: {app.returncode}")
             try:
-                with urlopen(address + "/json/list", timeout=2) as response:
-                    if any(
-                        p["type"] == "page" and "tauri.localhost" in p["url"]
-                        for p in json.load(response)
-                    ):
-                        break
-            except OSError:
-                pass
+                with http.open(address + "/json/version", timeout=2) as response:
+                    info = json.load(response)
+                if info.get("webSocketDebuggerUrl"):
+                    print(f"WebView2 available: {info.get('Browser')}", flush=True)
+                    break
+            except OSError as exc:
+                problem = exc
             time.sleep(0.5)
         else:
-            raise RuntimeError("Installed app did not load its local WebView2 page")
+            raise RuntimeError(f"No WebView2 endpoint for installed app: {problem}")
 
         with sync_playwright() as pw:
-            browser = pw.chromium.connect_over_cdp(address)
-            page = next(
-                p for context in browser.contexts for p in context.pages if "tauri.localhost" in p.url
-            )
+            browser = pw.chromium.connect_over_cdp(info["webSocketDebuggerUrl"], timeout=20000)
+            context = browser.contexts[0]
+            page = context.pages[0] if context.pages else context.wait_for_event("page", timeout=30000)
+            print(f"Initial desktop target: {page.url}", flush=True)
+            page.locator(".app-header .brand", has_text="Folder Cloak").wait_for(timeout=30000)
             page.set_default_timeout(90000)
             page.on("pageerror", lambda error: print(f"WebView2 error: {error}", flush=True))
             print(f"Desktop page loaded: {page.url}", flush=True)
@@ -121,6 +123,21 @@ def exercise_desktop(program: Path, work: Path) -> None:
             assert "郑文博" in text and "13800138000" not in text
         assert all((src / p).is_file() and digest(src / p) == h.hex() for p, h in baseline.items())
         print("Verified desktop output, unchecked name and untouched originals", flush=True)
+    except Exception:
+        print(f"Desktop process exit code: {app.poll()}", flush=True)
+        subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                f"Get-Process -Id {app.pid} | Format-List Id,MainWindowTitle,Responding; "
+                f"Get-CimInstance Win32_Process -Filter 'ParentProcessId={app.pid}' | Select-Object Name,ProcessId; "
+                'Get-ChildItem "${env:ProgramFiles(x86)}\\Microsoft\\EdgeWebView\\Application" -ErrorAction SilentlyContinue | Select-Object Name',
+            ],
+            timeout=15,
+        )
+        raise
     finally:
         if app.poll() is None:
             app.terminate()
@@ -134,6 +151,7 @@ def main() -> None:
     (msi,) = (RELEASE / "bundle/msi").glob(f"*_{version}_x64*.msi")
     (setup,) = (RELEASE / "bundle/nsis").glob(f"*_{version}_x64-setup.exe")
     temp = Path(tempfile.mkdtemp(prefix="fc-install-", dir=os.environ["RUNNER_TEMP"])).resolve()
+    errors = []
     for package in (msi, setup):
         work = temp / package.suffix[1:]
         work.mkdir()
@@ -151,9 +169,15 @@ def main() -> None:
             print(f"Verified installed binaries for {package.name}", flush=True)
             verify(desktop.with_name("doc-engine.exe"), work / "engine-test")
             exercise_desktop(desktop, work / "desktop-test")
+        except Exception as exc:
+            exc.add_note(f"Installed package: {package.name}")
+            errors.append(exc)
         finally:
             if package == msi:
                 run_installer(["msiexec.exe", "/x", str(msi), "/qn", "/norestart"])
+
+    if errors:
+        raise ExceptionGroup("Windows installation checks failed", errors)
 
 
 if __name__ == "__main__":
