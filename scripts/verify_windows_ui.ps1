@@ -32,11 +32,12 @@ function Wait-AppControl {
     while ([DateTime]::UtcNow -lt $deadline) {
         foreach ($item in (Get-AppControls)) {
             try {
-                $type = $item.Current.ControlType.ProgrammaticName
-                if ($Kind -and $type -ne "ControlType.$Kind") { continue }
-                if ($item.Current.Name.Trim() -in $Names -and $item.Current.IsEnabled) {
-                    return $item
-                }
+                # WebView2 can return a null name while replacing the current screen.
+                $current = $item.Current
+                if ([string]::IsNullOrWhiteSpace($current.Name)) { continue }
+                if ($current.Name -notin $Names -or -not $current.IsEnabled) { continue }
+                if ($Kind -and $current.ControlType.ProgrammaticName -ne "ControlType.$Kind") { continue }
+                return $item
             } catch [System.Windows.Automation.ElementNotAvailableException] {
                 continue
             }
