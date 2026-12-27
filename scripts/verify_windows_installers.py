@@ -17,7 +17,7 @@ import pymupdf
 from playwright.sync_api import sync_playwright
 
 from engine.tests.test_review_flow import make_sample_folder
-from scripts.verify_installed import fingerprint, verify
+from scripts.verify_installed import fingerprint, matches_windows_build, verify
 
 RELEASE = Path("src-tauri/target/release").resolve()
 
@@ -32,7 +32,8 @@ def run_installer(command: list[str] | str) -> None:
         raise RuntimeError(f"Installer failed with exit code {completed.returncode}")
 
 
-def find_program(expected: Path) -> Path:
+def find_program(expected: Path, kind: str) -> Path:
+    built = (RELEASE / "folder-cloak.exe").read_bytes()
     roots = [
         expected,
         Path(os.environ["LOCALAPPDATA"]) / "Folder Cloak",
@@ -45,7 +46,7 @@ def find_program(expected: Path) -> Path:
             if digest(engine) != digest(RELEASE / "doc-engine.exe"):
                 continue
             for desktop in engine.parent.glob("*.exe"):
-                if digest(desktop) == digest(RELEASE / "folder-cloak.exe"):
+                if desktop != engine and matches_windows_build(built, desktop.read_bytes(), kind):
                     return desktop
     print("Build files:", [p.name for p in RELEASE.glob("*.exe")])
     print("Installed files:", [str(p) for root in roots if root.is_dir() for p in root.rglob("*.exe")])
@@ -146,7 +147,7 @@ def main() -> None:
             # NSIS requires /D= to be the final, unquoted argument.
             run_installer(f'"{package}" /S /D={destination}')
         try:
-            desktop = find_program(destination)
+            desktop = find_program(destination, package.suffix[1:])
             print(f"Verified installed binaries for {package.name}", flush=True)
             verify(desktop.with_name("doc-engine.exe"), work / "engine-test")
             exercise_desktop(desktop, work / "desktop-test")

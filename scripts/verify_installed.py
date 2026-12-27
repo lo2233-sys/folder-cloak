@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,25 @@ from PIL import Image
 from pptx import Presentation
 
 from engine.tests.test_review_flow import make_sample_folder
+
+
+def matches_windows_build(built: bytes, installed: bytes, kind: str) -> bool:
+    """Tauri records one bundle type in each packaged executable (tauri-utils/platform.rs)."""
+    tag = b"__TAURI_BUNDLE_TYPE_VAR_" + {"msi": b"MSI", "exe": b"NSS"}[kind]
+    if len(installed) != len(built) or tag not in installed:
+        return False
+    if installed == built:
+        return True
+    # All bytes outside a single known tag must agree, even if other marker
+    # constants are present in the program's read-only strings.
+    for match in re.finditer(rb"__TAURI_BUNDLE_TYPE_VAR_(?:UNK|MSI|NSS)", built):
+        if (
+            installed[match.start() : match.end()] == tag
+            and installed[: match.start()] == built[: match.start()]
+            and installed[match.end() :] == built[match.end() :]
+        ):
+            return True
+    return False
 
 
 def fingerprint(folder: Path) -> dict[Path, bytes]:
